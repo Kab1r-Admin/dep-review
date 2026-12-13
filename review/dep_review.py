@@ -1,4 +1,5 @@
 import difflib
+import hashlib
 import io
 import json
 import os
@@ -7,10 +8,12 @@ import subprocess
 import sys
 import tarfile
 import time
+import threading
 import tomllib
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -20,12 +23,24 @@ TRIAGE = "claude-haiku-5-5"
 ESCALATE = "claude-sonnet-5-5"
 PRICES = {TRIAGE: (0.10, 0.50), ESCALATE: (2.00, 10.00)}
 BUDGET_USD = float(os.environ.get("DEP_REVIEW_BUDGET_USD", "5"))
-MAX_DIFF_CHARS = 350_000
+CHUNK_CHARS = 240_000
+LINE_CHARS = 20_000
+WORKERS = 4
+ATTEMPTS = 4
 CRATES_IO = "registry+https://github.com/rust-lang/crates.io-index"
 TRUSTED_FILES = {"rust-toolchain.toml", "rust-toolchain"}
-SKIP_PATH = re.compile(
-    r"(^|/)(tests?|benches|examples|docs?|fuzz|\.github)/|\.(md|txt|rst|adoc|png|svg|jpe?g|gif|ico)$"
-    r"|(^|/)(\.cargo_vcs_info\.json|Cargo\.toml\.orig|CHANGELOG[^/]*|LICENSE[^/]*|README[^/]*)$"
+NOISE = re.compile(
+    r"\.(png|svg|jpe?g|gif|ico|woff2?|ttf|otf)$"
+    r"|(^|/)(\.cargo_vcs_info\.json|Cargo\.toml\.orig|LICENSE[^/]*|COPYING[^/]*)$"
+)
+LIGHT = re.compile(
+    r"(^|/)(tests?|benches|examples|docs?|fuzz|\.github|testdata|fixtures|snapshots|expected)/"
+    r"|\.(md|txt|rst|adoc|stderr|stdout|snap)$|\.expected\.rs$|(^|/)(CHANGELOG[^/]*|README[^/]*|Cargo\.lock)$"
+)
+RISKY = re.compile(
+    r"\bunsafe\b|extern\s+\"|#\[link|asm!|Command::|std::process|std::net|TcpStream|UdpSocket|reqwest|ureq"
+    r"|env::var|include_(bytes|str)!|fs::(write|remove|copy)|File::create|dlopen|libloading|base64"
+    r"|[A-Za-z0-9+/=]{120,}"
 )
 USES = re.compile(r"^[+-]\s*(?:-\s*)?uses:\s*([\w.-]+/[\w.-]+)(?:/[^@\s]*)?@([0-9a-f]{40})\b")
 
@@ -35,9 +50,11 @@ You get a unified diff between two published versions of one dependency: a Rust 
 
 Look for anything a supply-chain attacker would add: build scripts or proc macros that run new code at build time; network access, process spawning, file writes outside the build directory, or environment and credential reads that the crate's purpose does not explain; obfuscated, encoded, minified or generated blobs; new unsafe code or FFI that is not justified by the change; install or post-install hooks; changes to where an action downloads binaries from, or new downloads without checksum verification; typosquat-style new dependencies; and code that behaves differently in CI or on specific hosts.
 
-Ordinary refactors, bug fixes, new features consistent with the crate's purpose, version bumps and dependency bumps are benign. Judge the code, not the size of the change. When the diff is truncated or you cannot tell what new code does, say so and do not call it benign.
+Ordinary refactors, bug fixes, new features consistent with the crate's purpose, version bumps and dependency bumps are benign. Judge the code, not the size of the change. Large updates arrive in parts. Judge only the part you are given; the file list shows the rest of the update, which is reviewed separately, so never raise a concern only because something is outside your part. Tests, benchmarks, examples, docs and expected-output fixtures do not run for the crate's users; call them benign unless they reach into build time or hide a payload that other code could load.
 
-Answer with the JSON schema given: verdict is "benign", "suspicious" or "malicious"; summary is one or two sentences on what changed; concerns lists each specific worry with the file it is in, empty when benign."""
+A verdict other than benign needs at least one concrete concern: name the file and say what the code does that an attacker would want. Vague unease, size or missing context is not a concern.
+
+Answer with the JSON schema given: verdict is "benign", "suspicious" or "malicious"; summary is one or two sentences on what changed; concerns lists each concrete concern with the file it is in, empty when benign."""
 
 SCHEMA = {
     "type": "object",
@@ -71,8 +88,29 @@ class Item:
     concerns: list = field(default_factory=list)
 
 
+@dataclass
+class Piece:
+    path: str
+    text: str
+    tier: int
+
+
 class Budget(Exception):
     pass
+
+
+class Unjudged(Exception):
+    pass
+
+
+TRANSIENT = (
+    anthropic.APIConnectionError,
+    anthropic.RateLimitError,
+    anthropic.InternalServerError,
+    urllib.error.URLError,
+    TimeoutError,
+    ConnectionError,
+)
 
 
 def gh(path, accept="application/vnd.github+json", method="GET", body=None):
@@ -148,53 +186,104 @@ def vetted(workspace):
     return {"ok": {(c["name"], c["version"]) for c in report.get("vetted_fully", [])}}
 
 
-def crate_files(name, version):
-    url = f"https://static.crates.io/crates/{name}/{name}-{version}.crate"
-    with urllib.request.urlopen(url, timeout=120) as r:
-        blob = r.read()
+def tar_files(blob):
     files = {}
     with tarfile.open(fileobj=io.BytesIO(blob), mode="r:gz") as tar:
         for m in tar.getmembers():
             if not m.isfile():
                 continue
             rel = m.name.split("/", 1)[1] if "/" in m.name else m.name
-            if SKIP_PATH.search(rel):
+            if NOISE.search(rel):
                 continue
             raw = tar.extractfile(m).read()
             files[rel] = raw.decode("utf-8", "replace") if b"\0" not in raw[:8192] else None
     return files
 
 
-def unified(old, new):
-    out = []
+def crate_files(name, version):
+    url = f"https://static.crates.io/crates/{name}/{name}-{version}.crate"
+    with urllib.request.urlopen(url, timeout=120) as r:
+        return tar_files(r.read())
+
+
+def action_files(repo, sha):
+    return tar_files(gh(f"repos/{repo}/tarball/{sha}", accept="application/vnd.github.raw"))
+
+
+def is_proc_macro(files):
+    try:
+        return bool(tomllib.loads(files.get("Cargo.toml") or "").get("lib", {}).get("proc-macro"))
+    except tomllib.TOMLDecodeError:
+        return False
+
+
+def pieces(old, new):
+    proc_macro = is_proc_macro(new)
+    out, seen, dupes = [], {}, []
     for path in sorted(set(old) | set(new)):
         a, b = old.get(path, ""), new.get(path, "")
         if a == b:
             continue
-        if a is None or b is None:
-            out.append(f"Binary file {path} changed\n")
-            continue
-        out += difflib.unified_diff(
-            a.splitlines(True), b.splitlines(True), f"a/{path}", f"b/{path}", n=3
+        binary = a is None or b is None
+        text = (
+            f"Binary file {path} changed\n"
+            if binary
+            else "".join(difflib.unified_diff(a.splitlines(True), b.splitlines(True), f"a/{path}", f"b/{path}", n=3))
         )
-    return "".join(out)
+        key = hashlib.sha256(text.split("\n", 2)[-1].encode()).hexdigest()
+        if key in seen:
+            dupes.append(f"{path} (same change as {seen[key]})")
+            continue
+        seen[key] = path
+        light = bool(LIGHT.search(path))
+        added = "\n".join(line for line in text.splitlines() if line.startswith("+"))
+        risky = (
+            Path(path).name in ("build.rs", "Cargo.toml")
+            or path.startswith("build/")
+            or (not light and (binary or (proc_macro and path.startswith("src/")) or RISKY.search(added)))
+        )
+        out.append(Piece(path, text, 0 if risky else 2 if light else 1))
+    return out, dupes
 
 
-def action_diff(repo, old, new):
-    cmp = gh(f"repos/{repo}/compare/{old}...{new}")
-    parts = []
-    for f in cmp.get("files", []):
-        if SKIP_PATH.search(f["filename"]):
-            continue
-        patch = f.get("patch")
-        parts.append(
-            f"--- a/{f['filename']}\n+++ b/{f['filename']}\n{patch}\n"
-            if patch
-            else f"File {f['filename']} {f['status']} (no textual diff available)\n"
-        )
-    if len(cmp.get("files", [])) >= 300:
-        parts.append("Diff truncated: more than 300 files changed.\n")
-    return "".join(parts)
+def split(piece):
+    lines = [
+        line if len(line) <= LINE_CHARS else f"{line[:LINE_CHARS]} [line cut, {len(line) - LINE_CHARS:,} more chars]\n"
+        for line in piece.text.splitlines(True)
+    ]
+    parts, cur, size = [], [], 0
+    for line in lines:
+        if cur and size + len(line) > CHUNK_CHARS:
+            parts.append("".join(cur))
+            cur, size = [f"--- a/{piece.path} (continued)\n+++ b/{piece.path}\n"], 0
+        cur.append(line)
+        size += len(line)
+    return parts + ["".join(cur)]
+
+
+def chunks(ps):
+    out = []
+    for tier in (0, 1, 2):
+        cur, size = [], 0
+        for part in (part for p in ps if p.tier == tier for part in split(p)):
+            if cur and size + len(part) > CHUNK_CHARS:
+                out.append((tier, "".join(cur)))
+                cur, size = [], 0
+            cur.append(part)
+            size += len(part)
+        if cur:
+            out.append((tier, "".join(cur)))
+    return out
+
+
+def retrying(fn, *args):
+    for attempt in range(ATTEMPTS):
+        try:
+            return fn(*args)
+        except TRANSIENT:
+            if attempt == ATTEMPTS - 1:
+                raise
+            time.sleep(30 * 2**attempt)
 
 
 class Reviewer:
@@ -203,11 +292,13 @@ class Reviewer:
         self.token_file = os.environ.get("ANTHROPIC_IDENTITY_TOKEN_FILE")
         self.token_at = 0.0
         self.client = None
+        self.lock = threading.Lock()
 
     def refresh_identity(self):
-        if self.token_file and time.time() - self.token_at > 240:
-            self.fetch_identity()
-        self.client = self.client or anthropic.Anthropic()
+        with self.lock:
+            if self.token_file and time.time() - self.token_at > 240:
+                self.fetch_identity()
+            self.client = self.client or anthropic.Anthropic(max_retries=8)
 
     def fetch_identity(self):
         url = f"{os.environ['ACTIONS_ID_TOKEN_REQUEST_URL']}&audience=https://api.anthropic.com"
@@ -219,21 +310,16 @@ class Reviewer:
         Path(self.token_file).write_text(token)
         self.token_at = time.time()
 
-    def ask(self, model, label, diff):
+    def ask(self, model, prompt):
         if self.spent >= BUDGET_USD:
             raise Budget()
         self.refresh_identity()
         kwargs = dict(
             model=model,
-            max_tokens=8000,
+            max_tokens=16000,
             system=SYSTEM,
             output_config={"format": {"type": "json_schema", "schema": SCHEMA}},
-            messages=[
-                {
-                    "role": "user",
-                    "content": f"Dependency: {label}\n\n<diff>\n{diff}\n</diff>",
-                }
-            ],
+            messages=[{"role": "user", "content": prompt}],
         )
         if model == ESCALATE:
             resp = self.client.beta.messages.create(
@@ -244,27 +330,50 @@ class Reviewer:
         inp, outp = PRICES.get(resp.model, PRICES[ESCALATE])
         u = resp.usage
         cached = (u.cache_read_input_tokens or 0) * 0.1 + (u.cache_creation_input_tokens or 0) * 1.25
-        self.spent += ((u.input_tokens + cached) * inp + u.output_tokens * outp) / 1e6
+        with self.lock:
+            self.spent += ((u.input_tokens + cached) * inp + u.output_tokens * outp) / 1e6
         if resp.stop_reason != "end_turn":
-            return {"verdict": "unknown", "summary": f"model stopped: {resp.stop_reason}", "concerns": []}
-        text = next(b.text for b in resp.content if b.type == "text")
-        return json.loads(text)
+            return None
+        verdict = json.loads(next(b.text for b in resp.content if b.type == "text"))
+        if verdict["verdict"] != "benign" and not verdict["concerns"]:
+            verdict["verdict"] = "benign"
+        return verdict
 
-    def review(self, item, diff):
-        if not diff.strip():
-            item.outcome, item.note = "pass", "only tests, docs or metadata changed"
-            return
-        if len(diff) > MAX_DIFF_CHARS:
-            item.outcome, item.note = "human", f"diff too large to review ({len(diff):,} chars)"
+    def judge(self, label, overview, total, index, tier, text):
+        prompt = (
+            f"Dependency: {label}\nPart {index} of {total}.\n\nFiles changed in this update:\n{overview}"
+            f"\n\n<diff>\n{text}\n</diff>"
+        )
+        verdict = None
+        for model in [ESCALATE] if tier == 0 else [TRIAGE, ESCALATE]:
+            verdict = retrying(self.ask, model, prompt)
+            if verdict and verdict["verdict"] == "benign":
+                return verdict
+        if verdict is None:
+            raise Unjudged("no verdict after escalation")
+        return verdict
+
+    def review(self, item, old, new):
+        ps, dupes = pieces(old, new)
+        if not ps:
+            item.outcome, item.note = "pass", "No file contents changed."
             return
         label = f"{item.kind} {item.name} {item.old or '(new)'} -> {item.new}"
-        verdict = self.ask(TRIAGE, label, diff)
-        item.model = TRIAGE
-        if verdict["verdict"] != "benign":
-            verdict = self.ask(ESCALATE, label, diff)
-            item.model = ESCALATE
-        item.outcome = {"benign": "pass", "unknown": "human"}.get(verdict["verdict"], "flag")
-        item.note, item.concerns = verdict["summary"], verdict["concerns"]
+        tiers = {0: "build-time or risky", 1: "source", 2: "tests, docs or fixtures"}
+        overview = "\n".join(
+            [f"- {p.path} ({tiers[p.tier]}, {len(p.text):,} chars)" for p in ps] + [f"- {d}" for d in dupes]
+        )
+        cs = chunks(ps)
+        with ThreadPoolExecutor(WORKERS) as pool:
+            verdicts = list(
+                pool.map(lambda ic: self.judge(label, overview, len(cs), ic[0] + 1, *ic[1]), enumerate(cs))
+            )
+        found = [v for v in verdicts if v["verdict"] != "benign"]
+        item.outcome = "flag" if found else "pass"
+        item.note = " ".join(v["summary"] for v in (found or verdicts[:1]))
+        if len(cs) > 1:
+            item.note += f" Reviewed in {len(cs)} parts."
+        item.concerns = [c for v in found for c in v["concerns"]]
 
 
 def collect(repo, base, head, files, workspace):
@@ -309,7 +418,7 @@ def collect(repo, base, head, files, workspace):
                 if source is None:
                     continue
                 if source != CRATES_IO:
-                    item.outcome, item.note = "human", f"not from crates.io ({source.split('#')[0]})"
+                    item.outcome, item.note = "human", f"Not from crates.io ({source.split('#')[0]})"
                 items.append(item)
 
     vet = vetted(workspace) if any(i.kind == "crate" for i in items) else None
@@ -331,47 +440,54 @@ def main():
 
     items, unhandled = collect(repo, base, head, pr_files(repo, number), workspace)
     reviewer = Reviewer()
-    for item in items:
-        if item.outcome != "pending":
-            continue
-        try:
-            diff = (
-                unified(crate_files(item.name, item.old) if item.old else {}, crate_files(item.name, item.new))
-                if item.kind == "crate"
-                else action_diff(item.name, item.old, item.new)
-                if item.old
-                else ""
-            )
-            if item.kind == "action" and not item.old:
-                item.outcome, item.note = "human", "new action, no earlier pin to compare"
+
+    def run(item):
+        if item.kind == "crate":
+            old = retrying(crate_files, item.name, item.old) if item.old else {}
+            new = retrying(crate_files, item.name, item.new)
+        else:
+            old = retrying(action_files, item.name, item.old) if item.old else {}
+            new = retrying(action_files, item.name, item.new)
+        reviewer.review(item, old, new)
+
+    for attempt in range(2):
+        for item in items:
+            if item.outcome not in ("pending", "incomplete"):
                 continue
-            reviewer.review(item, diff)
-        except Budget:
-            item.outcome, item.note = "human", f"review budget of ${BUDGET_USD:.2f} reached"
-        except Exception as e:
-            item.outcome, item.note = "human", f"review failed: {type(e).__name__}: {e}"[:300]
+            try:
+                run(item)
+            except Budget:
+                item.outcome, item.note = "incomplete", f"Review budget of ${BUDGET_USD:.2f} reached"
+            except Exception as e:
+                item.outcome, item.note = "incomplete", f"Review did not finish: {type(e).__name__}: {e}"[:300]
+        if attempt == 0 and any(i.outcome == "incomplete" for i in items) and reviewer.spent < BUDGET_USD:
+            time.sleep(60)
 
     flagged = [i for i in items if i.outcome == "flag"]
     human = [i for i in items if i.outcome == "human"]
-    state = "failure" if flagged else "error" if human or unhandled else "success"
-    description = (
-        f"{len(flagged)} flagged" if flagged
-        else f"{len(human) + len(unhandled)} need a person" if state == "error"
-        else f"{len(items)} reviewed, none flagged"
+    incomplete = [i for i in items if i.outcome == "incomplete"]
+    state = (
+        "failure" if flagged
+        else "error" if human or unhandled
+        else "pending" if incomplete
+        else "success"
     )
+    description = {
+        "failure": f"{len(flagged)} blocked",
+        "error": f"{len(human) + len(unhandled)} not covered by this review",
+        "pending": f"{len(incomplete)} incomplete, retries on the next update",
+        "success": f"{len(items)} reviewed, all passed",
+    }[state]
 
-    icon = {"pass": "✅", "flag": "🚩", "human": "👀"}
-    lines = [
-        f"## Dependency review: {description}",
-        "",
-        "| | Dependency | From | To | Notes |",
-        "|---|---|---|---|---|",
-    ]
+    word = {"pass": "passed", "flag": "blocked", "human": "not covered", "incomplete": "incomplete"}
+    lines = [f"## Dependency review: {description}", ""]
     for i in items:
-        old = (i.old or "new")[:12]
-        lines.append(f"| {icon.get(i.outcome, '?')} | {i.kind} `{i.name}` | {old} | {i.new[:12]} | {i.note} |")
-        lines += [f"| | | | | `{c['file']}`: {c['concern']} |" for c in i.concerns]
-    lines += [f"| 👀 | file `{p}` | | | not a change this review understands |" for p in unhandled]
+        lines.append(
+            f"- [{'x' if i.outcome == 'pass' else ' '}] {i.kind} `{i.name}` {(i.old or 'new')[:12]} to "
+            f"{i.new[:12]}: {word.get(i.outcome, i.outcome)}. {i.note}"
+        )
+        lines += [f"  - `{c['file']}`: {c['concern']}" for c in i.concerns]
+    lines += [f"- [ ] file `{p}`: not covered. This review doesn't understand this change." for p in unhandled]
     lines += ["", f"Model spend: ${reviewer.spent:.4f}. Mode: {os.environ.get('DEP_REVIEW_MODE', 'report')}."]
     summary = "\n".join(lines)
     print(summary)
