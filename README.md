@@ -9,7 +9,7 @@ A repository opts in with a caller workflow and the shared Renovate preset. On e
 3. Diffs each remaining version against the one it replaces: the published `.crate` files, or the action's source at both commits. A new action is diffed against nothing.
 4. Splits large diffs into parts of about 240,000 characters, risky files first: build scripts, manifests, proc-macro source, binaries, and changes that add `unsafe`, FFI, process, network, file or environment access, or long encoded strings. Identical file changes are reviewed once. Risky parts go straight to Claude Sonnet 5.5. Other source, then tests, docs and fixtures, go to Claude Haiku 5.5, and anything Haiku doesn't call benign goes to Sonnet, whose verdict stands. Only a concrete concern, naming a file and what its code does, counts against a dependency.
 5. Retries model and network failures with backoff, then retries any unfinished dependency once more in the same run.
-6. Sets a `dep-review` commit status on the pull request's head and writes a checklist to the run summary:
+6. Sets a `dep-review` commit status on the pull request's head and writes a table to the run summary, with a checkbox for each row's outcome:
    - `success`: every dependency reviewed and passed
    - `failure`: at least one dependency blocked by a concrete concern, or a toolchain bump that changes more than the channel
    - `pending`: a review couldn't finish, for example after the spend cap; Renovate won't automerge, and the next update to the pull request runs it again

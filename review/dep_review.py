@@ -465,6 +465,15 @@ def collect(repo, base, head, files, workspace):
     return items, unhandled
 
 
+def status(outcome):
+    word = {"pass": "passed", "flag": "blocked", "human": "not covered", "incomplete": "incomplete"}
+    return f"<ul><li>- [{'x' if outcome == 'pass' else ' '}] {word.get(outcome, outcome)}</li></ul>"
+
+
+def cell(text):
+    return " ".join(str(text).split()).replace("|", "\\|")
+
+
 def short(item, version):
     return version[:12] if item.kind == "action" else version
 
@@ -517,15 +526,19 @@ def main():
         "success": f"{len(items)} reviewed, all passed",
     }[state]
 
-    word = {"pass": "passed", "flag": "blocked", "human": "not covered", "incomplete": "incomplete"}
-    lines = [f"## Dependency review: {description}", ""]
+    lines = [
+        f"## Dependency review: {description}",
+        "",
+        "| Status | Dependency | From | To | Notes |",
+        "|---|---|---|---|---|",
+    ]
     for i in items:
         lines.append(
-            f"- [{'x' if i.outcome == 'pass' else ' '}] {i.kind} `{i.name}` {short(i, i.old or 'new')} to "
-            f"{short(i, i.new)}: {word.get(i.outcome, i.outcome)}. {i.note}"
+            f"| {status(i.outcome)} | {i.kind} `{i.name}` | {short(i, i.old or 'new')} | {short(i, i.new)} "
+            f"| {cell(i.note)} |"
         )
-        lines += [f"  - `{c['file']}`: {c['concern']}" for c in i.concerns]
-    lines += [f"- [ ] file `{p}`: not covered. This review doesn't understand this change." for p in unhandled]
+        lines += [f"| | | | | `{cell(c['file'])}`: {cell(c['concern'])} |" for c in i.concerns]
+    lines += [f"| {status('human')} | file `{p}` | | | This review doesn't understand this change. |" for p in unhandled]
     lines += ["", f"Model spend: ${reviewer.spent:.4f}. Mode: {os.environ.get('DEP_REVIEW_MODE', 'report')}."]
     summary = "\n".join(lines)
     print(summary)
