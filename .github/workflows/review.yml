@@ -68,3 +68,5 @@ jobs:
           ANTHROPIC_ORGANIZATION_ID: ${{ inputs.organization-id }}
           ANTHROPIC_FEDERATION_RULE_ID: ${{ inputs.federation-rule-id }}
           ANTHROPIC_IDENTITY_TOKEN_FILE: ${{ runner.temp }}/anthropic-jwt
+          DEP_REVIEW_RECORD_BUCKET: remote-state-5ab5-dep-review
+          DEP_REVIEW_RECORD_PROVIDER: ""
