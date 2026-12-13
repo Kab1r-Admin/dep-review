@@ -1,0 +1,17 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "description": "Shared Renovate settings for repositories reviewed by dep-review",
+  "gitIgnoredAuthors": ["41898282+github-actions[bot]@users.noreply.github.com"],
+  "packageRules": [
+    {
+      "description": "Wait a week before a new release is proposed, so a compromised release is likely found and yanked first",
+      "matchDatasources": ["crate", "github-tags", "github-releases", "github-digest", "docker", "helm", "npm"],
+      "minimumReleaseAge": "7 days"
+    },
+    {
+      "description": "The federation rule trusts this workflow only at refs/heads/main, so it must not be pinned to a digest",
+      "matchPackageNames": ["Kab1r-Admin/dep-review"],
+      "enabled": false
+    }
+  ]
+}
