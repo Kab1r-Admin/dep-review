@@ -6,13 +6,16 @@ A repository opts in with a caller workflow and the shared Renovate preset. On e
 
 1. Lists what changed: crate versions in every `Cargo.lock`, and GitHub Actions moved from one pinned commit to another.
 2. Skips crate versions that `cargo vet` already accepts through imported audits, and bumps of `rust-toolchain.toml`.
-3. Sends each remaining diff (the published `.crate` files, or the action's commits) to Claude Haiku 5.5, leaving out tests, docs and metadata. Anything Haiku doesn't call benign goes to Claude Sonnet 5.5, whose verdict stands.
-4. Sets a `dep-review` commit status on the pull request's head and writes a table to the run summary:
-   - `success`: everything reviewed and nothing flagged
-   - `failure`: at least one diff flagged as suspicious or malicious
-   - `error`: something needs a person, such as a diff over the size limit, a source other than crates.io, a new action, or a file this review doesn't understand
+3. Diffs each remaining version against the one it replaces: the published `.crate` files, or the action's source at both commits. A new action is diffed against nothing.
+4. Splits large diffs into parts of about 240,000 characters, risky files first: build scripts, manifests, proc-macro source, binaries, and changes that add `unsafe`, FFI, process, network, file or environment access, or long encoded strings. Identical file changes are reviewed once. Risky parts go straight to Claude Sonnet 5.5. Other source, then tests, docs and fixtures, go to Claude Haiku 5.5, and anything Haiku doesn't call benign goes to Sonnet, whose verdict stands. Only a concrete concern, naming a file and what its code does, counts against a dependency.
+5. Retries model and network failures with backoff, then retries any unfinished dependency once more in the same run.
+6. Sets a `dep-review` commit status on the pull request's head and writes a checklist to the run summary:
+   - `success`: every dependency reviewed and passed
+   - `failure`: at least one dependency blocked by a concrete concern
+   - `pending`: a review couldn't finish, for example after the spend cap; Renovate won't automerge, and the next update to the pull request runs it again
+   - `error`: a change this review doesn't cover, such as a source other than crates.io or a file it doesn't understand
 
-The review authenticates to Claude with Workload Identity Federation: the job's GitHub OIDC token is exchanged for a short-lived Anthropic token, so there's no API key anywhere. GitHub writes use the job's own `GITHUB_TOKEN`. A run stops calling the model once its estimated spend reaches `budget-usd` (default $5); whatever is left is marked for a person.
+The review authenticates to Claude with Workload Identity Federation: the job's GitHub OIDC token is exchanged for a short-lived Anthropic token, so there's no API key anywhere. GitHub writes use the job's own `GITHUB_TOKEN`. A run stops calling the model once its estimated spend reaches `budget-usd` (default $5), and anything left is marked incomplete.
 
 It runs in report-only mode: the status isn't required, and nothing is pushed to the pull request.
 
