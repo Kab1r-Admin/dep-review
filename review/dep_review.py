@@ -28,7 +28,9 @@ LINE_CHARS = 20_000
 WORKERS = 4
 ATTEMPTS = 4
 CRATES_IO = "registry+https://github.com/rust-lang/crates.io-index"
-TRUSTED_FILES = {"rust-toolchain.toml", "rust-toolchain"}
+TOOLCHAIN_FILES = {"rust-toolchain.toml", "rust-toolchain"}
+TOOLCHAIN = re.compile(r"(stable|beta|nightly)(-\d{4}-\d{2}-\d{2})?|\d+\.\d+(\.\d+)?")
+CHANNEL = re.compile(r'\s*channel\s*=\s*"([^"]*)"\s*')
 NOISE = re.compile(
     r"\.(png|svg|jpe?g|gif|ico|woff2?|ttf|otf)$"
     r"|(^|/)(\.cargo_vcs_info\.json|Cargo\.toml\.orig|LICENSE[^/]*|COPYING[^/]*)$"
@@ -376,11 +378,43 @@ class Reviewer:
         item.concerns = [c for v in found for c in v["concerns"]]
 
 
+def channel_change(before, after):
+    a, b = before.splitlines(), after.splitlines()
+    changed = [(x, y) for x, y in zip(a, b) if x != y]
+    if len(a) != len(b) or len(changed) != 1:
+        return None
+    old, new = changed[0]
+    if "[toolchain]" in after:
+        old, new = CHANNEL.fullmatch(old), CHANNEL.fullmatch(new)
+        if not (old and new):
+            return None
+        old, new = old[1], new[1]
+    old, new = old.strip(), new.strip()
+    return (old, new) if TOOLCHAIN.fullmatch(old) and TOOLCHAIN.fullmatch(new) else None
+
+
+def toolchain_items(repo, base, head, files):
+    toolchain = [f for f in files if Path(f["filename"]).name in TOOLCHAIN_FILES]
+    items = []
+    for f in toolchain:
+        path = f["filename"]
+        change = f["status"] == "modified" and channel_change(file_at(repo, path, base), file_at(repo, path, head))
+        item = Item("toolchain", path, *(change or (None, "changed")))
+        if not change:
+            item.outcome, item.note = "flag", "Changes more than the channel line, or not to an official Rust release name."
+        elif len(files) > len(toolchain):
+            item.outcome, item.note = "flag", "Other files change in the same pull request."
+        else:
+            item.outcome, item.note = "pass", "Only the channel changed."
+        items.append(item)
+    return items
+
+
 def collect(repo, base, head, files, workspace):
-    items, unhandled = [], []
+    items, unhandled = toolchain_items(repo, base, head, files), []
     for f in files:
         path, name = f["filename"], Path(f["filename"]).name
-        if name in ("Cargo.lock", "Cargo.toml") or name in TRUSTED_FILES:
+        if name in ("Cargo.lock", "Cargo.toml") or name in TOOLCHAIN_FILES:
             continue
         if path.startswith(".github/workflows/") or name in ("action.yml", "action.yaml"):
             other = [
@@ -429,6 +463,10 @@ def collect(repo, base, head, files, workspace):
         if ("ok" in vet and key in vet["ok"]) or ("failed" in vet and key not in vet["failed"]):
             i.outcome, i.note = "pass", "covered by imported cargo-vet audits"
     return items, unhandled
+
+
+def short(item, version):
+    return version[:12] if item.kind == "action" else version
 
 
 def main():
@@ -483,8 +521,8 @@ def main():
     lines = [f"## Dependency review: {description}", ""]
     for i in items:
         lines.append(
-            f"- [{'x' if i.outcome == 'pass' else ' '}] {i.kind} `{i.name}` {(i.old or 'new')[:12]} to "
-            f"{i.new[:12]}: {word.get(i.outcome, i.outcome)}. {i.note}"
+            f"- [{'x' if i.outcome == 'pass' else ' '}] {i.kind} `{i.name}` {short(i, i.old or 'new')} to "
+            f"{short(i, i.new)}: {word.get(i.outcome, i.outcome)}. {i.note}"
         )
         lines += [f"  - `{c['file']}`: {c['concern']}" for c in i.concerns]
     lines += [f"- [ ] file `{p}`: not covered. This review doesn't understand this change." for p in unhandled]
