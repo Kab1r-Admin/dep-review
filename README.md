@@ -52,12 +52,18 @@ Every crate or action update that the model passes is written to a private Cloud
 
 The run reaches the bucket with its GitHub OIDC token through Workload Identity Federation, without a service account or key. The provider accepts only tokens from this workflow on `main`, for a `pull_request` run that Renovate triggered, from an owner in its list. So a person pushing to a Renovate branch, or any other workflow or repository, can't write a pass. The members can create objects and read them but not overwrite or delete them, so an existing pass can't be replaced. The owner list lives only in the provider. If the bucket can't be reached, the run reviews everything as before.
 
-Setup, once, in the GCP project that holds the bucket (fish):
+Setup, once, in a GCP project of its own (fish). Cloud Storage needs a billing account linked even when usage stays inside the free tier; the block links the one from an existing project.
 
 ```fish
-set project remote-state-5ab5
-set bucket $project-dep-review
+set project dep-review-7c3e
+set bucket $project-record
 set owner_ids <owner-a-id> <owner-b-id>
+set billing_from <existing-project-id>
+
+gcloud projects create $project --name=dep-review
+gcloud billing projects link $project \
+    --billing-account=(gcloud billing projects describe $billing_from --format='value(billingAccountName)' | string replace billingAccounts/ '')
+gcloud services enable iam.googleapis.com sts.googleapis.com storage.googleapis.com --project=$project
 set num (gcloud projects describe $project --format='value(projectNumber)')
 set pool projects/$num/locations/global/workloadIdentityPools/dep-review
 
@@ -75,7 +81,7 @@ end
 echo $pool/providers/github
 ```
 
-Owner IDs come from `gh api users/OWNER --jq .id`. Put the printed provider name in `DEP_REVIEW_RECORD_PROVIDER` in `.github/workflows/review.yml`; while it's empty, the record is off. A regional Standard bucket in `us-west1` stays inside Cloud Storage's free tier at this size.
+Owner IDs come from `gh api users/OWNER --jq .id`. Put the printed provider name in `DEP_REVIEW_RECORD_PROVIDER` in `.github/workflows/review.yml`; while it's empty, the record is off. If the project ID is taken, pick another and change `DEP_REVIEW_RECORD_BUCKET` to match. A regional Standard bucket in `us-west1` stays inside Cloud Storage's free tier at this size.
 
 ## Anthropic setup
 
