@@ -5,13 +5,13 @@ Reviews Renovate pull requests for supply-chain attacks before they merge.
 A repository opts in with a caller workflow and the shared Renovate preset. On each Renovate pull request the review:
 
 1. Lists what changed: crate versions in every `Cargo.lock`, and GitHub Actions moved from one pinned commit to another.
-2. Skips crate versions that `cargo vet` already accepts through imported audits, and bumps of `rust-toolchain.toml`.
+2. Skips crate versions that `cargo vet` already accepts through imported audits. A Rust toolchain bump passes without a model call only when the pull request changes nothing but the channel line of `rust-toolchain.toml` (or the legacy `rust-toolchain`), from one official release name to another: `stable`, `beta`, `nightly`, a dated channel or a version number. Any other change in that file, or any other file in the same pull request, blocks it.
 3. Diffs each remaining version against the one it replaces: the published `.crate` files, or the action's source at both commits. A new action is diffed against nothing.
 4. Splits large diffs into parts of about 240,000 characters, risky files first: build scripts, manifests, proc-macro source, binaries, and changes that add `unsafe`, FFI, process, network, file or environment access, or long encoded strings. Identical file changes are reviewed once. Risky parts go straight to Claude Sonnet 5.5. Other source, then tests, docs and fixtures, go to Claude Haiku 5.5, and anything Haiku doesn't call benign goes to Sonnet, whose verdict stands. Only a concrete concern, naming a file and what its code does, counts against a dependency.
 5. Retries model and network failures with backoff, then retries any unfinished dependency once more in the same run.
 6. Sets a `dep-review` commit status on the pull request's head and writes a checklist to the run summary:
    - `success`: every dependency reviewed and passed
-   - `failure`: at least one dependency blocked by a concrete concern
+   - `failure`: at least one dependency blocked by a concrete concern, or a toolchain bump that changes more than the channel
    - `pending`: a review couldn't finish, for example after the spend cap; Renovate won't automerge, and the next update to the pull request runs it again
    - `error`: a change this review doesn't cover, such as a source other than crates.io or a file it doesn't understand
 
