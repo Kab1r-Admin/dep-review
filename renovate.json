@@ -1,0 +1,15 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "config:best-practices",
+    "local>Kab1r-Admin/dep-review"
+  ],
+  "pip-compile": {
+    "managerFilePatterns": [
+      "/^review/requirements\\.txt$/"
+    ]
+  },
+  "pip_requirements": {
+    "enabled": false
+  }
+}

@@ -1,0 +1,70 @@
+name: dep-review
+
+on:
+  workflow_call:
+    inputs:
+      organization-id:
+        description: Anthropic organization ID
+        type: string
+        required: true
+      federation-rule-id:
+        description: Federation rule that trusts this workflow for the calling owner
+        type: string
+        required: true
+      budget-usd:
+        description: Stop calling the model once this run's estimated spend reaches this
+        type: string
+        default: "5"
+
+permissions: {}
+
+env:
+  CARGO_VET_VERSION: 0.10.5
+
+jobs:
+  review:
+    if: >-
+      github.event_name == 'pull_request'
+      && github.event.pull_request.user.login == 'renovate[bot]'
+      && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      pull-requests: read
+      statuses: write
+      id-token: write
+    concurrency:
+      group: dep-review-${{ github.repository }}-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: Kab1r-Admin/dep-review
+          ref: main
+          path: .dep-review
+          persist-credentials: false
+      - id: vet-cache
+        if: hashFiles('supply-chain/config.toml') != ''
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/.cargo/bin/cargo-vet
+          key: cargo-vet-${{ runner.os }}-${{ env.CARGO_VET_VERSION }}
+      - if: hashFiles('supply-chain/config.toml') != '' && steps.vet-cache.outputs.cache-hit != 'true'
+        run: cargo +stable install cargo-vet --locked --version "$CARGO_VET_VERSION"
+      - run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet --require-hashes --only-binary :all: -r .dep-review/review/requirements.txt
+      - run: '"$RUNNER_TEMP/venv/bin/python" .dep-review/review/dep_review.py'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          RUSTUP_TOOLCHAIN: stable
+          DEP_REVIEW_BUDGET_USD: ${{ inputs.budget-usd }}
+          DEP_REVIEW_MODE: report
+          ANTHROPIC_ORGANIZATION_ID: ${{ inputs.organization-id }}
+          ANTHROPIC_FEDERATION_RULE_ID: ${{ inputs.federation-rule-id }}
+          ANTHROPIC_IDENTITY_TOKEN_FILE: ${{ runner.temp }}/anthropic-jwt
