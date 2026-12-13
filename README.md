@@ -52,36 +52,22 @@ Every crate or action update that the model passes is written to a private Cloud
 
 The run reaches the bucket with its GitHub OIDC token through Workload Identity Federation, without a service account or key. The provider accepts only tokens from this workflow on `main`, for a `pull_request` run that Renovate triggered, from an owner in its list. So a person pushing to a Renovate branch, or any other workflow or repository, can't write a pass. The members can create objects and read them but not overwrite or delete them, so an existing pass can't be replaced. The owner list lives only in the provider. If the bucket can't be reached, the run reviews everything as before.
 
-Setup, once, in a GCP project of its own (fish). Cloud Storage needs a billing account linked even when usage stays inside the free tier; the block links the one from an existing project.
+Setup lives outside this repository, as infrastructure code for a GCP project of its own:
 
-```fish
-set project dep-review-7c3e
-set bucket $project-record
-set owner_ids <owner-a-id> <owner-b-id>
-set billing_from <existing-project-id>
+- A Standard bucket in `us-west1` with uniform access, public access prevention and no soft delete. At this size it stays inside Cloud Storage's free tier, though the project still needs a billing account linked.
+- The `iam`, `sts` and `storage` APIs enabled.
+- A workload identity pool with one OIDC provider for `https://token.actions.githubusercontent.com`, mapping `google.subject` to `assertion.sub`, with this condition:
 
-gcloud projects create $project --name=dep-review
-gcloud billing projects link $project \
-    --billing-account=(gcloud billing projects describe $billing_from --format='value(billingAccountName)' | string replace billingAccounts/ '')
-gcloud services enable iam.googleapis.com sts.googleapis.com storage.googleapis.com --project=$project
-set num (gcloud projects describe $project --format='value(projectNumber)')
-set pool projects/$num/locations/global/workloadIdentityPools/dep-review
+  ```
+  assertion.job_workflow_ref == 'Kab1r-Admin/dep-review/.github/workflows/review.yml@refs/heads/main'
+    && assertion.event_name == 'pull_request'
+    && assertion.actor == 'renovate[bot]'
+    && assertion.repository_owner_id in ["<owner-a-id>", "<owner-b-id>"]
+  ```
 
-gcloud storage buckets create gs://$bucket --project=$project --location=us-west1 \
-    --uniform-bucket-level-access --public-access-prevention --soft-delete-duration=0
-gcloud iam workload-identity-pools create dep-review --project=$project --location=global
-gcloud iam workload-identity-pools providers create-oidc github --project=$project --location=global \
-    --workload-identity-pool=dep-review --issuer-uri=https://token.actions.githubusercontent.com \
-    --attribute-mapping=google.subject=assertion.sub \
-    --attribute-condition="assertion.job_workflow_ref == 'Kab1r-Admin/dep-review/.github/workflows/review.yml@refs/heads/main' && assertion.event_name == 'pull_request' && assertion.actor == 'renovate[bot]' && assertion.repository_owner_id in ['"(string join "', '" $owner_ids)"']"
-for role in roles/storage.objectViewer roles/storage.objectCreator
-    gcloud storage buckets add-iam-policy-binding gs://$bucket \
-        --member="principalSet://iam.googleapis.com/$pool/*" --role=$role
-end
-echo $pool/providers/github
-```
+- `roles/storage.objectViewer` and `roles/storage.objectCreator` on the bucket for `principalSet://iam.googleapis.com/<pool>/*`.
 
-Owner IDs come from `gh api users/OWNER --jq .id`. Put the printed provider name in `DEP_REVIEW_RECORD_PROVIDER` in `.github/workflows/review.yml`; while it's empty, the record is off. If the project ID is taken, pick another and change `DEP_REVIEW_RECORD_BUCKET` to match. A regional Standard bucket in `us-west1` stays inside Cloud Storage's free tier at this size.
+Put the bucket name in `DEP_REVIEW_RECORD_BUCKET` and the provider's full name (`projects/<number>/locations/global/workloadIdentityPools/<pool>/providers/<provider>`) in `DEP_REVIEW_RECORD_PROVIDER` in `.github/workflows/review.yml`. While either is empty, the record is off.
 
 ## Anthropic setup
 
