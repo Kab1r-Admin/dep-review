@@ -44,6 +44,7 @@ RISKY = re.compile(
     r"|env::var|include_(bytes|str)!|fs::(write|remove|copy)|File::create|dlopen|libloading|base64"
     r"|[A-Za-z0-9+/=]{120,}"
 )
+RECORD_VERSION = 1
 USES = re.compile(r"^[+-]\s*(?:-\s*)?uses:\s*([\w.-]+/[\w.-]+)(?:/[^@\s]*)?@([0-9a-f]{40})\b")
 
 SYSTEM = """You review dependency updates for supply-chain attacks before they are merged into a maintainer's repositories.
@@ -88,6 +89,7 @@ class Item:
     note: str = ""
     model: str = ""
     concerns: list = field(default_factory=list)
+    recordable: bool = False
 
 
 @dataclass
@@ -358,7 +360,7 @@ class Reviewer:
     def review(self, item, old, new):
         ps, dupes = pieces(old, new)
         if not ps:
-            item.outcome, item.note = "pass", "No file contents changed."
+            item.outcome, item.note, item.recordable = "pass", "No file contents changed.", True
             return
         label = f"{item.kind} {item.name} {item.old or '(new)'} -> {item.new}"
         tiers = {0: "build-time or risky", 1: "source", 2: "tests, docs or fixtures"}
@@ -372,10 +374,96 @@ class Reviewer:
             )
         found = [v for v in verdicts if v["verdict"] != "benign"]
         item.outcome = "flag" if found else "pass"
+        item.recordable = not found
         item.note = " ".join(v["summary"] for v in (found or verdicts[:1]))
         if len(cs) > 1:
             item.note += f" Reviewed in {len(cs)} parts."
         item.concerns = [c for v in found for c in v["concerns"]]
+
+
+class Record:
+    def __init__(self):
+        self.bucket = os.environ.get("DEP_REVIEW_RECORD_BUCKET")
+        self.provider = os.environ.get("DEP_REVIEW_RECORD_PROVIDER")
+        self.token = None
+        if self.bucket and self.provider:
+            try:
+                self.token = self.exchange()
+            except Exception as e:
+                print(f"Shared review record unavailable: {e}", file=sys.stderr)
+
+    def exchange(self):
+        url = f"{os.environ['ACTIONS_ID_TOKEN_REQUEST_URL']}&audience=https://iam.googleapis.com/{self.provider}"
+        req = urllib.request.Request(
+            url, headers={"Authorization": f"Bearer {os.environ['ACTIONS_ID_TOKEN_REQUEST_TOKEN']}"}
+        )
+        with urllib.request.urlopen(req, timeout=30) as r:
+            jwt = json.load(r)["value"]
+        body = {
+            "audience": f"//iam.googleapis.com/{self.provider}",
+            "grantType": "urn:ietf:params:oauth:grant-type:token-exchange",
+            "requestedTokenType": "urn:ietf:params:oauth:token-type:access_token",
+            "scope": "https://www.googleapis.com/auth/devstorage.read_write",
+            "subjectTokenType": "urn:ietf:params:oauth:token-type:jwt",
+            "subjectToken": jwt,
+        }
+        req = urllib.request.Request(
+            "https://sts.googleapis.com/v1/token",
+            data=json.dumps(body).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return json.load(r)["access_token"]
+
+    def name(self, item):
+        key = json.dumps([item.kind, item.name, item.old, item.new]).encode()
+        return f"v{RECORD_VERSION}/{item.kind}/{hashlib.sha256(key).hexdigest()}.json"
+
+    def call(self, url, data=None):
+        req = urllib.request.Request(
+            url,
+            data=data,
+            method="POST" if data is not None else "GET",
+            headers={"Authorization": f"Bearer {self.token}", "Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return json.load(r)
+
+    def find(self, item):
+        if not self.token:
+            return None
+        obj = urllib.parse.quote(self.name(item), safe="")
+        try:
+            return self.call(f"https://storage.googleapis.com/storage/v1/b/{self.bucket}/o/{obj}?alt=media")
+        except urllib.error.HTTPError as e:
+            if e.code != 404:
+                print(f"Shared review record lookup failed: {e}", file=sys.stderr)
+        except Exception as e:
+            print(f"Shared review record lookup failed: {e}", file=sys.stderr)
+        return None
+
+    def add(self, item):
+        if not self.token or not item.recordable:
+            return
+        env = os.environ
+        entry = {
+            "kind": item.kind,
+            "name": item.name,
+            "old": item.old,
+            "new": item.new,
+            "note": item.note,
+            "reviewed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "run": f"{env['GITHUB_SERVER_URL']}/{env['GITHUB_REPOSITORY']}/actions/runs/{env['GITHUB_RUN_ID']}",
+        }
+        query = urllib.parse.urlencode({"uploadType": "media", "name": self.name(item), "ifGenerationMatch": 0})
+        try:
+            url = f"https://storage.googleapis.com/upload/storage/v1/b/{self.bucket}/o?{query}"
+            self.call(url, json.dumps(entry).encode())
+        except urllib.error.HTTPError as e:
+            if e.code != 412:
+                print(f"Shared review record write failed: {e}", file=sys.stderr)
+        except Exception as e:
+            print(f"Shared review record write failed: {e}", file=sys.stderr)
 
 
 def channel_change(before, after):
@@ -487,6 +575,10 @@ def main():
 
     items, unhandled = collect(repo, base, head, pr_files(repo, number), workspace)
     reviewer = Reviewer()
+    record = Record()
+    for item in items:
+        if item.kind in ("crate", "action") and item.outcome == "pending" and (found := record.find(item)):
+            item.outcome, item.note = "pass", f"Passed review in another repository on {found['reviewed_at'][:10]}."
 
     def run(item):
         if item.kind == "crate":
@@ -496,6 +588,7 @@ def main():
             old = retrying(action_files, item.name, item.old) if item.old else {}
             new = retrying(action_files, item.name, item.new)
         reviewer.review(item, old, new)
+        record.add(item)
 
     for attempt in range(2):
         for item in items:

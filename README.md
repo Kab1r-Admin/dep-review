@@ -5,7 +5,7 @@ Reviews Renovate pull requests for supply-chain attacks before they merge.
 A repository opts in with a caller workflow and the shared Renovate preset. On each Renovate pull request the review:
 
 1. Lists what changed: crate versions in every `Cargo.lock`, and GitHub Actions moved from one pinned commit to another.
-2. Skips crate versions that `cargo vet` already accepts through imported audits. A Rust toolchain bump passes without a model call only when the pull request changes nothing but the channel line of `rust-toolchain.toml` (or the legacy `rust-toolchain`), from one official release name to another: `stable`, `beta`, `nightly`, a dated channel or a version number. Any other change in that file, or any other file in the same pull request, blocks it.
+2. Skips crate versions that `cargo vet` already accepts through imported audits, and crate or action updates that already passed this review in any opted-in repository (see [Shared review record](#shared-review-record)). A Rust toolchain bump passes without a model call only when the pull request changes nothing but the channel line of `rust-toolchain.toml` (or the legacy `rust-toolchain`), from one official release name to another: `stable`, `beta`, `nightly`, a dated channel or a version number. Any other change in that file, or any other file in the same pull request, blocks it.
 3. Diffs each remaining version against the one it replaces: the published `.crate` files, or the action's source at both commits. A new action is diffed against nothing.
 4. Splits large diffs into parts of about 240,000 characters, risky files first: build scripts, manifests, proc-macro source, binaries, and changes that add `unsafe`, FFI, process, network, file or environment access, or long encoded strings. Identical file changes are reviewed once. Risky parts go straight to Claude Sonnet 5.5. Other source, then tests, docs and fixtures, go to Claude Haiku 5.5, and anything Haiku doesn't call benign goes to Sonnet, whose verdict stands. Only a concrete concern, naming a file and what its code does, counts against a dependency.
 5. Retries model and network failures with backoff, then retries any unfinished dependency once more in the same run.
@@ -45,6 +45,29 @@ jobs:
 Renovate config: add `github>Kab1r-Admin/dep-review` to `extends`. The preset holds new releases back for 7 days and stops Renovate pinning this workflow to a digest, which the federation rule wouldn't accept.
 
 For crates, run `cargo vet init` and import the shared audit sets (`cargo vet import mozilla`, `google`, `bytecode-alliance`, `zcash`, `isrg`, `embark-studios`), then `cargo vet regenerate exemptions`.
+
+## Shared review record
+
+Every crate or action update that the model passes is written to a private Cloud Storage bucket, keyed by a hash of the kind, name and both versions. Before reviewing, each run looks the update up there and passes any it finds, so a version reviewed in one repository isn't paid for again in another. Crate versions on crates.io and action commits are immutable, so the same key always means the same diff. Only passes are written: a blocked update is reviewed again wherever it shows up. Passes that came from `cargo vet` or the toolchain check aren't written, since they depend on the repository. Bumping `RECORD_VERSION` in `review/dep_review.py` starts a fresh record, for when the review itself changes enough that old passes shouldn't count.
+
+The run reaches the bucket with its GitHub OIDC token through Workload Identity Federation, without a service account or key. The provider accepts only tokens from this workflow on `main`, for a `pull_request` run that Renovate triggered, from an owner in its list. So a person pushing to a Renovate branch, or any other workflow or repository, can't write a pass. The members can create objects and read them but not overwrite or delete them, so an existing pass can't be replaced. The owner list lives only in the provider. If the bucket can't be reached, the run reviews everything as before.
+
+Setup lives outside this repository, as infrastructure code for a GCP project of its own:
+
+- A Standard bucket in `us-west1` with uniform access, public access prevention and no soft delete. At this size it stays inside Cloud Storage's free tier, though the project still needs a billing account linked.
+- The `iam`, `sts` and `storage` APIs enabled.
+- A workload identity pool with one OIDC provider for `https://token.actions.githubusercontent.com`, mapping `google.subject` to `assertion.sub`, with this condition:
+
+  ```
+  assertion.job_workflow_ref == 'Kab1r-Admin/dep-review/.github/workflows/review.yml@refs/heads/main'
+    && assertion.event_name == 'pull_request'
+    && assertion.actor == 'renovate[bot]'
+    && assertion.repository_owner_id in ["<owner-a-id>", "<owner-b-id>"]
+  ```
+
+- `roles/storage.objectViewer` and `roles/storage.objectCreator` on the bucket for `principalSet://iam.googleapis.com/<pool>/*`.
+
+Put the bucket name in `DEP_REVIEW_RECORD_BUCKET` and the provider's full name (`projects/<number>/locations/global/workloadIdentityPools/<pool>/providers/<provider>`) in `DEP_REVIEW_RECORD_PROVIDER` in `.github/workflows/review.yml`. While either is empty, the record is off.
 
 ## Anthropic setup
 
