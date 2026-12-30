@@ -70,8 +70,16 @@ def untar(blob, nested=True, strip=True):
             if nested and rel.startswith("charts/") and rel.endswith(".tgz"):
                 files.update({f"{rel[:-4]}/{k}": v for k, v in untar(raw).items()})
                 continue
-            files[rel] = raw.decode("utf-8", "replace") if b"\0" not in raw[:8192] else None
+            files[rel] = text_or_binary(raw)
     return files
+
+
+class Binary(str):
+    pass
+
+
+def text_or_binary(raw):
+    return raw.decode("utf-8", "replace") if b"\0" not in raw[:8192] else Binary(f"\0binary sha256:{hashlib.sha256(raw).hexdigest()}")
 
 
 class StripAuthOnRedirect(urllib.request.HTTPRedirectHandler):
@@ -183,7 +191,7 @@ class Registry:
             try:
                 unpacked = untar(blob, nested=helm, strip=helm)
             except tarfile.TarError:
-                unpacked = {title: blob.decode("utf-8", "replace") if b"\0" not in blob[:8192] else None}
+                unpacked = {title: text_or_binary(blob)}
             files.update(unpacked)
         return files
 
@@ -312,7 +320,7 @@ def unzip(blob, strip=""):
             if info.is_dir():
                 continue
             raw = z.read(info)
-            files[info.filename.removeprefix(strip)] = raw.decode("utf-8", "replace") if b"\0" not in raw[:8192] else None
+            files[info.filename.removeprefix(strip)] = text_or_binary(raw)
     return files
 
 

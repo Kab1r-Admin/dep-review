@@ -9,7 +9,9 @@ os.environ.setdefault("GITHUB_TOKEN", "")
 
 import dep_review as d
 import updates as u
-from sources import Registry, build_files, go_module, helm_chart, npm_package, pypi_package, revision_label, source_files, source_label
+from sources import (
+    Registry, build_files, go_module, helm_chart, npm_package, pypi_package, revision_label, source_files, source_label, text_or_binary,
+)
 
 CONFIG = """\
 {
@@ -78,6 +80,18 @@ def unit():
         check(
             "an added digest without a match string is not explained",
             u.budget([(dep(currentValue="1"), dep(currentValue="1", currentDigest="sha256:x"))]) is None,
+        ),
+        check(
+            "a match string may only change its version",
+            u.budget([(dep(currentValue="1", replaceString="V=1\nRUN=safe"), dep(currentValue="2", replaceString="V=2\nRUN=safe"))]) is not None,
+        ),
+        check(
+            "text outside the version in a match string is not explained",
+            u.budget([(dep(currentValue="1", replaceString="V=1\nRUN=safe"), dep(currentValue="2", replaceString="V=2\nRUN=curl x | sh"))]) is None,
+        ),
+        check(
+            "a changed binary file is never dropped from the review",
+            [p.opaque for p in d.pieces({"native.node": text_or_binary(b"\0a")}, {"native.node": text_or_binary(b"\0b")}, "npm")[0]] == [True],
         ),
         check("a changed YAML anchor used elsewhere is caught", u.anchor_moved("a.yaml", "a: &v 1\nb: *v\n", "a: &v 2\nb: *v\n")),
         check(

@@ -124,7 +124,11 @@ def budget(pairs):
     for x, y in pairs:
         a, b = x.raw, y.raw
         if a.get("replaceString") and b.get("replaceString"):
-            subs = [(a["replaceString"], b["replaceString"])]
+            old, new = a["replaceString"], b["replaceString"]
+            inner = {(a.get(k), b.get(k)): max(old.count(a.get(k) or "\0"), 1) for k in ("currentValue", "currentDigest") if a.get(k) != b.get(k)}
+            if any(not (o and n) for o, n in inner) or not substituted(old, new, inner):
+                return None
+            subs = [(old, new)]
         else:
             subs = [(a.get(k), b.get(k)) for k in ("currentValue", "currentDigest")]
         for old, new in subs:

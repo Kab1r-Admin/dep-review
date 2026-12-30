@@ -23,6 +23,7 @@ import anthropic
 
 from sources import (
     BUILD,
+    Binary,
     GITHUB_REF,
     LOCKFILE,
     RAW,
@@ -37,6 +38,7 @@ from sources import (
     revision_label,
     source_files,
     source_label,
+    text_or_binary,
     untar,
 )
 from updates import ExtractFailed, analyze, artifact_managers, extract, repo_config
@@ -53,6 +55,7 @@ CRATES_IO = "registry+https://github.com/rust-lang/crates.io-index"
 TOOLCHAIN_FILES = {"rust-toolchain.toml", "rust-toolchain"}
 TOOLCHAIN = re.compile(r"(stable|beta|nightly)(-\d{4}-\d{2}-\d{2})?|\d+\.\d+(\.\d+)?")
 CHANNEL = re.compile(r'\s*channel\s*=\s*"([^"]*)"\s*')
+MEDIA = re.compile(r"\.(png|svg|jpe?g|gif|ico|webp|woff2?|ttf|otf)$")
 NOISE = re.compile(
     r"\.(png|svg|jpe?g|gif|ico|woff2?|ttf|otf)$"
     r"|(^|/)(\.cargo_vcs_info\.json|Cargo\.toml\.orig|LICENSE[^/]*|COPYING[^/]*)$"
@@ -132,6 +135,7 @@ class Piece:
     path: str
     text: str
     tier: int
+    opaque: bool = False
 
 
 class Budget(Exception):
@@ -235,7 +239,7 @@ def tar_files(blob):
             if NOISE.search(rel):
                 continue
             raw = tar.extractfile(m).read()
-            files[rel] = raw.decode("utf-8", "replace") if b"\0" not in raw[:8192] else None
+            files[rel] = text_or_binary(raw)
     return files
 
 
@@ -270,7 +274,7 @@ def pieces(old, new, kind="crate"):
         a, b = old.get(path, ""), new.get(path, "")
         if a == b:
             continue
-        binary = a is None or b is None
+        binary = isinstance(a, Binary) or isinstance(b, Binary)
         text = (
             f"Binary file {path} changed\n"
             if binary
@@ -291,7 +295,7 @@ def pieces(old, new, kind="crate"):
             or (package and bool(BUILD.search(path)))
             or (not light and (binary or (proc_macro and path.startswith("src/")) or pattern.search(added)))
         )
-        out.append(Piece(path, text, 0 if risky else 2 if light else 1))
+        out.append(Piece(path, text, 0 if risky else 2 if light else 1, binary and not (light or MEDIA.search(path))))
     return out, dupes
 
 
@@ -409,6 +413,10 @@ class Reviewer:
         if not ps:
             item.outcome, item.note = "pass", "No file contents changed."
             return
+        if opaque := [p.path for p in ps if p.opaque]:
+            item.outcome = "human"
+            item.note = f"Changes binary files this review can't read: {', '.join(opaque[:5])}" + (f" and {len(opaque) - 5} more" if len(opaque) > 5 else "")
+            return
         label = f"{item.kind} {item.name} {item.old or '(new)'} -> {item.new}{subject}"
         tiers = {0: "build-time or risky", 1: "source", 2: "tests, docs or fixtures"}
         overview = "\n".join(
@@ -507,6 +515,13 @@ def dep_item(x, y, read):
     return item
 
 
+def embedded_config(text):
+    try:
+        return json.loads(text).get("renovate")
+    except (json.JSONDecodeError, AttributeError):
+        return None
+
+
 def collect(repo, base, head, files, trees, scratch):
     items = toolchain_items(repo, base, head, files)
     changed = [f["filename"] for f in files if Path(f["filename"]).name not in TOOLCHAIN_FILES | {"Cargo.lock"}]
@@ -523,10 +538,13 @@ def collect(repo, base, head, files, trees, scratch):
             if config is None:
                 raise ExtractFailed("The base branch has no Renovate config.")
             found = {tag: extract(trees[tag], config, scratch, tag) for tag in ("base", "head")}
-            result = analyze(found["base"], found["head"], changed, read, artifact_managers(), {config_name})
+            embedded = config_name == "package.json"
+            result = analyze(found["base"], found["head"], changed, read, artifact_managers(), set() if embedded else {config_name})
         except ExtractFailed as e:
             return items, {p: str(e)[:300] for p in changed}
         unhandled = result.unexplained
+        if embedded and "package.json" in changed and embedded_config(read("package.json", "base")) != embedded_config(read("package.json", "head")):
+            unhandled["package.json"] = "Changes the Renovate config this review reads."
         seen = {}
         for x, y in result.updates:
             if y.manager == "cargo":

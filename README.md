@@ -21,11 +21,11 @@ It runs in report-only mode: the status isn't required, and nothing is pushed to
 
 ## What counts as explained
 
-For each changed file, the dependencies Renovate finds at the base and head commits are matched by manager, name, package, datasource and registry. The file is explained when the head content is the base content with only those dependencies' old version strings replaced by their new ones: the whole string Renovate matched where it reports one (an image reference, a `uses:` line, a custom manager's match), otherwise the version and digest. Each swap is limited to as many places as Renovate found that dependency, so a short version can't also change an unrelated line, and a changed YAML anchor that's used elsewhere is not explained.
+For each changed file, the dependencies Renovate finds at the base and head commits are matched by manager, name, package, datasource and registry. The file is explained when the head content is the base content with only those dependencies' old version strings replaced by their new ones: the whole string Renovate matched where it reports one (an image reference, a `uses:` line, a custom manager's match), otherwise the version and digest. Where Renovate's match covers more than the version, only the version and digest inside it may differ. Each swap is limited to as many places as Renovate found that dependency, so a short version can't also change an unrelated line, and a changed YAML anchor that's used elsewhere is not explained.
 
 Some ecosystem tools rewrite more than a version: `go mod tidy`, `flux install` and lockfile updates. When the file belongs to a manager that Renovate updates with such a tool, the new and changed dependencies Renovate finds are each reviewed, and the file's own diff is reviewed as a whole by Sonnet, once for identical copies. Lockfiles are reviewed the same way, as a diff; `Cargo.lock` gets the per-crate review instead.
 
-Anything else is a change this review doesn't cover: a file Renovate finds no dependencies in, a file whose dependencies changed name or source, a change to the Renovate config, or extraction failing.
+Anything else is a change this review doesn't cover: a file Renovate finds no dependencies in, a file whose dependencies changed name or source, a change to the Renovate config (for a `renovate` key in `package.json`, only that key counts), or extraction failing.
 
 ## What each kind of update gets
 
@@ -37,7 +37,7 @@ Anything else is a change this review doesn't cover: a file Renovate finds no de
 - npm, PyPI and Go modules: the published package at both versions, checked against the registry's integrity hash (npm), the listed SHA-256 (PyPI, source distribution first) or the Go checksum database. Install and build files go straight to Sonnet.
 - Crates: the published `.crate` files, unless `cargo vet` already accepts the version.
 
-Datasources this review can't fetch yet (for example RubyGems, Maven, NuGet, Terraform registries, or a custom datasource) and version ranges with no single pinned release are not covered, so they stay for you.
+A changed binary file in a package, chart or artifact, other than images and fonts, can't be read, so that dependency is not covered. Datasources this review can't fetch yet (for example RubyGems, Maven, NuGet, Terraform registries, or a custom datasource) and version ranges with no single pinned release are not covered, so they stay for you.
 
 What it can't check for an image: whether the image's contents were really built from the source it names. Labels are written by whoever pushed the image, so an attacker with the publisher's registry credentials can push a malicious image with honest-looking labels, and this review would pass it. The application source between releases isn't reviewed either, only how it's built. The same goes for release binaries downloaded from GitHub: the review covers how the release is built, not the binaries themselves. Transitive packages in lockfiles other than `Cargo.lock` are reviewed as part of the lockfile diff, not one by one. The 7-day release age in the preset is what covers those cases.
 
