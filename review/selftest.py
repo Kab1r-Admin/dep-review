@@ -1,6 +1,8 @@
+import json
 import os
 import subprocess
 import sys
+import re
 import tempfile
 from pathlib import Path
 
@@ -11,6 +13,7 @@ import dep_review as d
 import updates as u
 from sources import (
     Registry, build_files, go_module, helm_chart, npm_package, pypi_package, revision_label, source_files, source_label, text_or_binary,
+    apk_index, apko_lock,
 )
 
 CONFIG = """\
@@ -120,9 +123,64 @@ def unit():
                 {"a.png": text_or_binary(b"\0b"), "native.node": text_or_binary(b"\0d")}, "npm",
             )[0]),
         ),
+        check(
+            "a melange recipe's pinned GitHub source is found",
+            d.upstream(
+                "package:\n  name: x\n  version: 1.2.3\nvars:\n  org: acme\npipeline:\n  - uses: git-checkout\n    with:\n"
+                "      repository: https://github.com/${{vars.org}}/x\n      tag: v${{package.version}}\n      expected-commit: abc123\n"
+            ) == ("acme/x", "abc123"),
+        ),
+        check(
+            "an apko lockfile is read by package and architecture",
+            apko_lock(json.dumps({"contents": {"packages": [{"name": "busybox", "version": "1.37.0-r5", "architecture": "x86_64",
+                "url": "https://packages.wolfi.dev/os/x86_64/busybox-1.37.0-r5.apk", "checksum": "Q1x"}]}}))
+            == {("x86_64", "busybox"): {"version": "1.37.0-r5", "repo": "https://packages.wolfi.dev/os", "checksum": "Q1x"}},
+        ),
         check("Python pre and post releases count as pinned", all(d.pinned({"currentValue": f"=={v}"}, "pypi") for v in ("1.2.3rc1", "1.2.3.post1", "1.2.3.dev1", "1!2.0"))),
         check("a release with no path reviews build files", d.source_path("acme/app", "v2", "X_VERSION=v2\n")["build"]),
     ]
+
+
+def signed_index(tmp, entries, tamper=False):
+    import gzip, io, tarfile
+    key = Path(tmp, "test.rsa")
+    subprocess.run(["openssl", "genrsa", "-out", str(key), "2048"], check=True, capture_output=True)
+    subprocess.run(["openssl", "rsa", "-in", str(key), "-pubout", "-out", f"{key}.pub"], check=True, capture_output=True)
+    raw = io.BytesIO()
+    with tarfile.open(fileobj=raw, mode="w") as tar:
+        data = entries.encode()
+        info = tarfile.TarInfo("APKINDEX")
+        info.size = len(data)
+        tar.addfile(info, io.BytesIO(data))
+    body = gzip.compress(raw.getvalue())
+    Path(tmp, "body").write_bytes(body)
+    sig = subprocess.run(["openssl", "dgst", "-sha256", "-sign", str(key), f"{tmp}/body"], check=True, capture_output=True).stdout
+    header = tarfile.TarInfo(".SIGN.RSA256.test.rsa.pub")
+    header.size = len(sig)
+    signature = header.tobuf(format=tarfile.USTAR_FORMAT) + sig + b"\0" * (-len(sig) % 512)
+    if tamper:
+        body = gzip.compress(raw.getvalue().replace(b"1.0-r0", b"6.6-r6"))
+    return Path(f"{key}.pub"), gzip.compress(signature) + body
+
+
+def apk_signature():
+    import sources
+    results = []
+    for tamper in (False, True):
+        with tempfile.TemporaryDirectory() as tmp:
+            pub, blob = signed_index(tmp, "P:jq\nV:1.0-r0\nc:abc\n\n", tamper)
+            sources.APK_KEYS["https://example.test/os"] = pub
+            sources.APK_CACHE.pop(("https://example.test/os", "x86_64"), None)
+            real = sources.fetch
+            sources.fetch = lambda url, **kw: (blob, {})
+            try:
+                ok = ("jq", "1.0-r0") in sources.apk_index("https://example.test/os", "x86_64")
+            except sources.Mismatch:
+                ok = False
+            finally:
+                sources.fetch = real
+            results.append(check("a tampered package index fails its signature check" if tamper else "a signed package index is accepted", ok != tamper))
+    return results
 
 
 def write(root, files):
@@ -213,11 +271,20 @@ def live():
         ps, _ = d.pieces(fa, fb, kind)
         print(f"     {name}: {len(fb)} files, {len(ps)} changed")
         results.append(check(f"{kind} {name} {a} -> {b}, checked against its registry digest", probe in fb and len(ps) > 0))
+    index = apk_index("https://packages.wolfi.dev/os", "x86_64")
+    versions = sorted((v for (n, v), e in index.items() if n == "jq" and e.get("c")), key=lambda v: [int(x) if x.isdigit() else 0 for x in re.split(r"[.\-r_]+", v)])
+    print(f"     wolfi index: {len(index)} entries, jq versions {versions[-3:]}")
+    results.append(check("Wolfi's index passes its signature check against the pinned key", len(index) > 1000 and len(versions) >= 2))
+    if len(versions) >= 2:
+        item = d.Item("apk", "jq", versions[-2], versions[-1], src={"repo": "https://packages.wolfi.dev/os", "arch": {"x86_64": index[("jq", versions[-1])].get("C")}})
+        a, b = d.wolfi_files(item, item.old), d.wolfi_files(item, item.new)
+        print(f"     jq recipes at {a and a['commit'][:12]} and {b['commit'][:12]}, upstream {b['upstream']}")
+        results.append(check("a Wolfi package's recipe is fetched at the commit its index names", "package:" in b["recipe"] and bool(a)))
     return results
 
 
 if __name__ == "__main__":
-    results = unit()
+    results = unit() + apk_signature()
     if "--renovate" in sys.argv:
         results += renovate()
     if "--live" in sys.argv:

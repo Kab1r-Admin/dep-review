@@ -6,7 +6,12 @@ import re
 import tarfile
 import threading
 import base64
+import os
+import subprocess
+import tempfile
 import zipfile
+import zlib
+from pathlib import Path
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -369,4 +374,79 @@ def go_module(module, version):
     if not want or want[1] != got:
         raise Mismatch(f"{module} {version} from the Go module proxy doesn't match the Go checksum database")
     return unzip(blob, strip=f"{module}@{version}/")
+
+
+APK_KEYS = {"https://packages.wolfi.dev/os": Path(__file__).with_name("wolfi-signing.rsa.pub")}
+APK_SOURCES = {"https://packages.wolfi.dev/os": "wolfi-dev/os"}
+APK_LOCK = threading.Lock()
+APK_CACHE = {}
+
+
+def gzip_members(blob):
+    out = []
+    while blob:
+        z = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        data = z.decompress(blob)
+        used = len(blob) - len(z.unused_data)
+        out.append((blob[:used], data))
+        blob = z.unused_data
+    return out
+
+
+def tar_entry(data):
+    return data[:100].rstrip(b"\0").decode(), data[512:512 + int(data[124:136].strip(b"\0 ") or b"0", 8)]
+
+
+def verify_rsa(key, signature, data, digest):
+    with tempfile.TemporaryDirectory() as tmp:
+        Path(tmp, "sig").write_bytes(signature)
+        Path(tmp, "data").write_bytes(data)
+        run = subprocess.run(
+            ["openssl", "dgst", f"-{digest}", "-verify", str(key), "-signature", f"{tmp}/sig", f"{tmp}/data"],
+            capture_output=True, text=True, env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")},
+        )
+    return run.returncode == 0
+
+
+def apk_index(repo, arch):
+    repo = repo.rstrip("/")
+    with APK_LOCK:
+        if (repo, arch) in APK_CACHE:
+            return APK_CACHE[(repo, arch)]
+    if repo not in APK_KEYS:
+        raise NotCovered(f"no signing key is pinned for the package repository {repo}")
+    blob, _ = fetch(f"{repo}/{arch}/APKINDEX.tar.gz", timeout=300)
+    members = gzip_members(blob)
+    name, signature = tar_entry(members[0][1])
+    m = re.fullmatch(r"\.SIGN\.(RSA256|RSA)\.(.+)", name)
+    key = APK_KEYS[repo]
+    if not m or m[2] != key.name:
+        raise Mismatch(f"{repo}/{arch}/APKINDEX.tar.gz isn't signed with the pinned key ({name or 'no signature'})")
+    digest = "sha256" if m[1] == "RSA256" else "sha1"
+    if not verify_rsa(key, signature, b"".join(raw for raw, _ in members[1:]), digest):
+        raise Mismatch(f"{repo}/{arch}/APKINDEX.tar.gz fails its signature check")
+    index = tarfile.open(fileobj=io.BytesIO(b"".join(data for _, data in members[1:]))).extractfile("APKINDEX").read().decode()
+    entries = {}
+    for block in index.split("\n\n"):
+        fields = dict(line.split(":", 1) for line in block.splitlines() if len(line) > 2 and line[1] == ":")
+        if "P" in fields and "V" in fields:
+            entries[(fields["P"], fields["V"])] = fields
+    with APK_LOCK:
+        APK_CACHE[(repo, arch)] = entries
+    return entries
+
+
+def apko_lock(text):
+    try:
+        doc = json.loads(text)
+        packages = doc["contents"]["packages"]
+    except (json.JSONDecodeError, KeyError, TypeError):
+        return None
+    if not isinstance(packages, list) or not all(isinstance(p, dict) and str(p.get("url", "")).endswith(".apk") for p in packages):
+        return None
+    out = {}
+    for p in packages:
+        repo = p["url"].rsplit("/", 2)[0]
+        out[(p["architecture"], p["name"])] = {"version": p["version"], "repo": repo, "checksum": p.get("checksum")}
+    return out
 
