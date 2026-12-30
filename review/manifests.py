@@ -263,6 +263,17 @@ def untar(blob, nested=True, strip=True):
     return files
 
 
+class StripAuthOnRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is not None and urllib.parse.urlsplit(newurl).netloc != urllib.parse.urlsplit(req.full_url).netloc:
+            new.remove_header("Authorization")
+        return new
+
+
+OPENER = urllib.request.build_opener(StripAuthOnRedirect)
+
+
 class Mismatch(Exception):
     pass
 
@@ -295,9 +306,7 @@ class Registry:
         if tok := self.tokens.get((host, repo)):
             headers["Authorization"] = f"Bearer {tok}"
         try:
-            with urllib.request.urlopen(
-                urllib.request.Request(f"https://{host}/v2/{repo}/{path}", headers=headers), timeout=120
-            ) as r:
+            with OPENER.open(urllib.request.Request(f"https://{host}/v2/{repo}/{path}", headers=headers), timeout=120) as r:
                 return r.read(), r.headers
         except urllib.error.HTTPError as e:
             if e.code != 401 or retried:
