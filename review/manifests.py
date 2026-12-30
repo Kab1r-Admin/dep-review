@@ -146,7 +146,7 @@ def references(path, text, catalog):
             src = cs.get("sourceRef") or {}
             version = str(cs.get("version", ""))
             line = next(
-                (b["version"][1:] for b in mappings(chunk, start) if "chart" in b and b.get("version", ("",))[0] == version),
+                (b["version"][1:] for b in mappings(chunk, start) if "chart" in b and "version" in b and b["version"][0] == version),
                 None,
             )
             if version and line is not None and src.get("kind") == "HelmRepository":
@@ -157,7 +157,7 @@ def references(path, text, catalog):
                 )
         if kind == "OCIRepository" and isinstance(spec.get("ref"), dict) and spec["ref"].get("tag"):
             tag = str(spec["ref"]["tag"])
-            line = next((b["tag"][1:] for b in mappings(chunk, start) if b.get("tag", ("",))[0] == tag), None)
+            line = next((b["tag"][1:] for b in mappings(chunk, start) if "tag" in b and b["tag"][0] == tag), None)
             if line is not None:
                 layer = (spec.get("layerSelector") or {}).get("mediaType")
                 refs.append(Ref("oci", str(spec.get("url", "")).removeprefix("oci://"), tag, {line[0]: (line[1], tag)}, {"layer": layer}))

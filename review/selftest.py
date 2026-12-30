@@ -128,6 +128,10 @@ def unit(root):
     slash = "resources:\n- https://github.com/acme/app/config?ref=v1/production\n"
     slash2 = slash.replace("v1/", "v2/")
     results.append(check("a GitHub ref with a slash is not explained", not explain(slash, slash2, references("k.yaml", slash, catalog), references("k.yaml", slash2, catalog))[0]))
+    local = "apiVersion: helm.toolkit.fluxcd.io/v2\nkind: HelmRelease\nspec:\n  chart:\n    spec:\n      chart: ./charts/app\n      sourceRef:\n        kind: GitRepository\n        name: flux-system\n  values:\n    image:\n      repository: ghcr.io/acme/app\n      tag: 1.0.0\n"
+    local2 = local.replace("tag: 1.0.0", "tag: 1.1.0")
+    explained, changed = explain(local, local2, references("h.yaml", local, catalog), references("h.yaml", local2, catalog))
+    results.append(check("HelmRelease with a local chart and no version", explained and [k[0] for k in changed] == ["image"]))
     return results
 
 
