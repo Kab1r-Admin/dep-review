@@ -42,6 +42,8 @@ jobs:
       federation-rule-id: ${{ vars.DEP_REVIEW_FEDERATION_RULE_ID }}
 ```
 
+If Renovate runs as your own GitHub App rather than the Renovate app, pass that app's bot login as `renovate-login`, such as `my-app[bot]`; the review only runs on pull requests that login opens.
+
 Renovate config: add `github>Kab1r-Admin/dep-review` to `extends`. The preset holds new releases back for 7 days and stops Renovate pinning this workflow to a digest, which the federation rule wouldn't accept.
 
 For crates, run `cargo vet init` and import the shared audit sets (`cargo vet import mozilla`, `google`, `bytecode-alliance`, `zcash`, `isrg`, `embark-studios`), then `cargo vet regenerate exemptions`.
