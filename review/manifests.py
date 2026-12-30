@@ -32,7 +32,9 @@ SOURCE_LABEL = re.compile(r"^(?:git\+)?https://github\.com/([\w.-]+/[\w.-]+?)(?:
 BUILD = re.compile(
     r"(^|/)(Dockerfile[^/]*|[^/]*\.Dockerfile|Containerfile[^/]*|docker-bake\.hcl|\.goreleaser[^/]*|Makefile|[^/]*\.mk"
     r"|go\.mod|go\.sum|package\.json|package-lock\.json|npm-shrinkwrap\.json|yarn\.lock|pnpm-lock\.yaml|Cargo\.lock"
-    r"|poetry\.lock|uv\.lock|Pipfile\.lock|Gemfile(\.lock)?|composer\.(json|lock)|requirements[^/]*\.txt|pyproject\.toml|Cargo\.toml|build\.rs|[^/]*\.sh|entrypoint[^/]*)$"
+    r"|poetry\.lock|uv\.lock|Pipfile(\.lock)?|Gemfile(\.lock)?|composer\.(json|lock)|setup\.(py|cfg)|MANIFEST\.in"
+    r"|pom\.xml|build\.gradle(\.kts)?|settings\.gradle(\.kts)?|CMakeLists\.txt|meson\.build|BUILD(\.bazel)?|WORKSPACE|MODULE\.bazel"
+    r"|[^/]*\.bzl|Justfile|justfile|Taskfile\.ya?ml|Earthfile|flake\.(nix|lock)|default\.nix|go\.work|\.npmrc|\.yarnrc(\.yml)?|build\.zig|requirements[^/]*\.txt|pyproject\.toml|Cargo\.toml|build\.rs|[^/]*\.sh|entrypoint[^/]*)$"
     r"|^\.github/workflows/|^(hack|scripts|build|ci|docker)/"
 )
 LOCKFILE = re.compile(r"(^|/)(go\.sum|package-lock\.json|npm-shrinkwrap\.json|yarn\.lock|pnpm-lock\.yaml|Cargo\.lock|poetry\.lock|uv\.lock|Pipfile\.lock|Gemfile\.lock|composer\.lock)$")
