@@ -113,6 +113,15 @@ def unit(root):
     oci2 = oci.replace("tag: v1", "tag: v2")
     _, changed = explain(oci, oci2, references("o.yaml", oci, catalog), references("o.yaml", oci2, catalog))
     results.append(check("OCIRepository keeps its layer selector", [r.info.get("layer") for r in changed.values()] == ["application/vnd.acme.tar"]))
+    args = 'args: ["https://raw.githubusercontent.com/acme/app/v1/config.yaml", "--plugin=https://plugins.example/v1/plugin.so"]\n'
+    args2 = args.replace("/v1/", "/v2/")
+    results.append(check("a version change outside the reference is not explained", not explain(args, args2, references("a.yaml", args, catalog), references("a.yaml", args2, catalog))[0]))
+    two = oci + "---\n" + oci.replace("name: x", "name: y").replace("application/vnd.acme.tar", "application/vnd.other.tar")
+    two2 = two.replace("tag: v1", "tag: v2")
+    _, changed = explain(two, two2, references("o.yaml", two, catalog), references("o.yaml", two2, catalog))
+    results.append(check("two OCIRepository layers stay two reviews", len(changed) == 2))
+    files = {"overlays/prod/kustomization.yaml": "resources:\n- ../../base\n", "base/kustomization.yaml": "resources:\n- deployment.yaml\n", "base/deployment.yaml": "x", "docs/a.md": "y"}
+    results.append(check("kustomize overlay brings its base", sorted(source_files(files, "overlays/prod", False)) == ["base/deployment.yaml", "base/kustomization.yaml", "overlays/prod/kustomization.yaml"]))
     return results
 
 
@@ -140,8 +149,8 @@ def live():
         sub = sorted({p.split("/")[1] for p in fb if p.startswith("charts/")})
         print(f"     {chart}: {len(fb)} files, {len(ps)} changed, {len(d.chunks(ps))} parts, subcharts {sub[:8]}")
         results.append(check(f"chart {chart} {a} -> {b}", len(fb) > 0 and len(ps) > 0))
-    fa = source_files(d.action_files("nginx/nginx-gateway-fabric", "v2.7.2"), "config/crd/gateway-api/experimental", False)
-    fb = source_files(d.action_files("nginx/nginx-gateway-fabric", "v2.9.2"), "config/crd/gateway-api/experimental", False)
+    fa = source_files(d.repo_files("nginx/nginx-gateway-fabric", "v2.7.2"), "config/crd/gateway-api/experimental", False)
+    fb = source_files(d.repo_files("nginx/nginx-gateway-fabric", "v2.9.2"), "config/crd/gateway-api/experimental", False)
     print(f"     gateway api crds: {len(fa)} -> {len(fb)} files")
     results.append(check("github path at two tags", len(fb) > 0))
     return results

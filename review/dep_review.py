@@ -23,12 +23,14 @@ from manifests import (
     MANIFEST_FILE,
     Catalog,
     Mismatch,
+    NotCovered,
     Registry,
     build_files,
     explain,
     flux_generated,
     helm_chart,
     references,
+    untar,
     revision_label,
     source_files,
     source_label,
@@ -231,6 +233,10 @@ def crate_files(name, version):
         return tar_files(r.read())
 
 
+def repo_files(repo, ref):
+    return untar(gh(f"repos/{repo}/tarball/{ref}", accept="application/vnd.github.raw"), nested=False)
+
+
 def action_files(repo, sha):
     return tar_files(gh(f"repos/{repo}/tarball/{sha}", accept="application/vnd.github.raw"))
 
@@ -383,7 +389,8 @@ class Reviewer:
         return verdict
 
     def review(self, item, old, new, subject=""):
-        old, new = ({k: v for k, v in fs.items() if not NOISE.search(k)} for fs in (old, new))
+        if item.kind in ("crate", "action"):
+            old, new = ({k: v for k, v in fs.items() if not NOISE.search(k)} for fs in (old, new))
         ps, dupes = pieces(old, new, item.kind)
         if not ps:
             item.outcome, item.note = "pass", "No file contents changed."
@@ -502,7 +509,7 @@ def collect(repo, base, head, files, workspace):
                 unhandled.append(path)
             for key, ref in changed.items():
                 found.setdefault(key, ref)
-        for (kind, name, old, new), ref in found.items():
+        for (kind, name, _, old, new), ref in found.items():
             item = Item(kind, name, old, new, src=ref.info)
             if kind == "chart" and not ref.info.get("source"):
                 item.outcome, item.note = "human", "No single HelmRepository matches this chart's source."
@@ -595,7 +602,7 @@ def main():
         elif item.kind == "oci":
             fetch = lambda v: registry.artifact(item.name, v, item.src.get("layer"))
         elif item.kind == "source":
-            fetch = lambda v: source_files(action_files(item.src["repo"], v), item.src["path"], item.src["file"])
+            fetch = lambda v: source_files(repo_files(item.src["repo"], v), item.src["path"], item.src["file"])
         else:
             fetch = lambda v: item.src["new" if v == item.new else "old"]
         old = retrying(fetch, item.old) if item.old else {}
@@ -609,6 +616,8 @@ def main():
                 run(item)
             except Budget:
                 item.outcome, item.note = "incomplete", f"Review budget of ${BUDGET_USD:.2f} reached"
+            except NotCovered as e:
+                item.outcome, item.note = "human", str(e)[:300]
             except Mismatch as e:
                 item.outcome, item.note = "flag", "The published artifact doesn't match its listing."
                 item.concerns = [{"file": item.name, "concern": str(e)[:300]}]

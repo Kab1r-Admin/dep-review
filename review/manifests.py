@@ -2,6 +2,7 @@ import difflib
 import hashlib
 import io
 import json
+import posixpath
 import re
 import tarfile
 import threading
@@ -91,7 +92,7 @@ def mappings(lines, offset=0):
         block = blocks.setdefault(indent, {})
         if not block:
             out.append(block)
-        block[m["key"]] = (m["value"], offset + i)
+        block[m["key"]] = (m["value"], offset + i, m.start("value"))
     return out
 
 
@@ -101,37 +102,38 @@ def references(path, text, catalog):
         if (m := IMAGE_LINE.match(line)) and "$" not in m["ref"]:
             name, tag, digest = split_image(m["ref"])
             version = m["ref"][len(name):].lstrip(":")
-            refs.append(Ref("image", name, version, {i: version}))
+            refs.append(Ref("image", name, version, {i: (m.end("ref") - len(version), version)}))
         for m in GITHUB_REF.finditer(line):
             sub = urllib.parse.unquote(m["path"] or "").strip("/")
-            refs.append(Ref("source", f"{m['repo']}/{sub}".rstrip("/"), m["ref"], {i: m["ref"]}, {"repo": m["repo"], "path": sub, "file": False}))
+            refs.append(Ref("source", f"{m['repo']}/{sub}".rstrip("/"), m["ref"], {i: (m.start("ref"), m["ref"])}, {"repo": m["repo"], "path": sub, "file": False}))
         for m in RAW.finditer(line):
             sub = urllib.parse.unquote(m["path"])
-            refs.append(Ref("source", f"{m['repo']}/{sub}", m["ref"], {i: m["ref"]}, {"repo": m["repo"], "path": sub, "file": True}))
+            refs.append(Ref("source", f"{m['repo']}/{sub}", m["ref"], {i: (m.start("ref"), m["ref"])}, {"repo": m["repo"], "path": sub, "file": True}))
         if (m := ANNOTATION.search(line)) and m["ds"] == "docker":
             found, group = {}, None
             for j in range(i + 1, len(lines)):
                 if not (kv := ENV.match(lines[j].strip())) or group not in (None, kv["key"].rsplit("_", 1)[0]):
                     break
                 group = kv["key"].rsplit("_", 1)[0]
+                col = lines[j].index("=") + 1
                 if DIGEST.fullmatch(kv["value"]):
-                    found["digest"] = (kv["value"], j)
+                    found["digest"] = (kv["value"], j, col)
                 elif kv["key"].endswith(("_VERSION", "_TAG")):
-                    found["tag"] = (kv["value"], j)
+                    found["tag"] = (kv["value"], j, col)
             if "tag" in found:
                 version = found["tag"][0] + (f"@{found['digest'][0]}" if "digest" in found else "")
-                refs.append(Ref("image", m["dep"], version, {j: v for v, j in found.values()}))
+                refs.append(Ref("image", m["dep"], version, {j: (c, v) for v, j, c in found.values()}))
 
     kustomization = Path(path).name.startswith("kustomization.")
     for block in mappings(lines):
         if "repository" in block and "tag" in block and block["repository"][0] and block["tag"][0]:
-            registry = block.get("registry", ("", 0))[0]
+            registry = block.get("registry", ("",))[0]
             name = f"{registry}/{block['repository'][0]}" if registry else block["repository"][0]
-            tag, line = block["tag"]
-            refs.append(Ref("image", name, tag, {line: tag}))
+            tag, line, col = block["tag"]
+            refs.append(Ref("image", name, tag, {line: (col, tag)}))
         if kustomization and "name" in block and "newTag" in block:
-            tag, line = block["newTag"]
-            refs.append(Ref("image", block.get("newName", block["name"])[0], tag, {line: tag}))
+            tag, line, col = block["newTag"]
+            refs.append(Ref("image", block.get("newName", block["name"])[0], tag, {line: (col, tag)}))
 
     for start, chunk, doc in docs(text):
         if not isinstance(doc, dict):
@@ -143,21 +145,21 @@ def references(path, text, catalog):
             src = cs.get("sourceRef") or {}
             version = str(cs.get("version", ""))
             line = next(
-                (b["version"][1] for b in mappings(chunk, start) if "chart" in b and b.get("version", ("",))[0] == version),
+                (b["version"][1:] for b in mappings(chunk, start) if "chart" in b and b.get("version", ("",))[0] == version),
                 None,
             )
             if version and line is not None and src.get("kind") == "HelmRepository":
                 source = catalog.resolve(path, src.get("namespace") or ns, src.get("name"))
                 refs.append(
-                    Ref("chart", f"{cs.get('chart')} from {source[0] if source else src.get('name')}", version, {line: version},
+                    Ref("chart", f"{cs.get('chart')} from {source[0] if source else src.get('name')}", version, {line[0]: (line[1], version)},
                         {"chart": cs.get("chart"), "source": source})
                 )
         if kind == "OCIRepository" and isinstance(spec.get("ref"), dict) and spec["ref"].get("tag"):
             tag = str(spec["ref"]["tag"])
-            line = next((b["tag"][1] for b in mappings(chunk, start) if b.get("tag", ("",))[0] == tag), None)
+            line = next((b["tag"][1:] for b in mappings(chunk, start) if b.get("tag", ("",))[0] == tag), None)
             if line is not None:
                 layer = (spec.get("layerSelector") or {}).get("mediaType")
-                refs.append(Ref("oci", str(spec.get("url", "")).removeprefix("oci://"), tag, {line: tag}, {"layer": layer}))
+                refs.append(Ref("oci", str(spec.get("url", "")).removeprefix("oci://"), tag, {line[0]: (line[1], tag)}, {"layer": layer}))
     return refs
 
 
@@ -199,8 +201,8 @@ def explain(before, after, refs_before, refs_after):
     at_b, at_a = {}, {}
     for at, refs in ((at_b, refs_before), (at_a, refs_after)):
         for r in refs:
-            for i, t in r.lines.items():
-                at.setdefault(i, []).append((r, t))
+            for i, span in r.lines.items():
+                at.setdefault(i, []).append((r, span))
     changed, explained = {}, True
     for op, i1, i2, j1, j2 in difflib.SequenceMatcher(None, b, a, autojunk=False).get_opcodes():
         if op == "equal":
@@ -209,18 +211,22 @@ def explain(before, after, refs_before, refs_after):
             explained = False
             continue
         for i, j in zip(range(i1, i2), range(j1, j2)):
-            hb, ha = at_b.get(i, []), at_a.get(j, [])
+            hb = sorted(at_b.get(i, []), key=lambda x: x[1][0])
+            ha = sorted(at_a.get(j, []), key=lambda x: x[1][0])
+            pairs = list(zip(hb, ha))
             line = a[j]
-            for (rb, tb), (ra, ta) in zip(hb, ha):
-                line = line.replace(ta, tb)
+            for (rb, (_, tb)), (ra, (ca, ta)) in reversed(pairs):
+                line = line[:ca] + tb + line[ca + len(ta):] if line[ca:ca + len(ta)] == ta else None
+                if line is None:
+                    break
             if not (hb and len(hb) == len(ha) and line == b[i]) or any(
-                (rb.kind, rb.name) != (ra.kind, ra.name) for (rb, _), (ra, _) in zip(hb, ha)
+                (rb.kind, rb.name, rb.info) != (ra.kind, ra.name, ra.info) for (rb, _), (ra, _) in pairs
             ):
                 explained = False
                 continue
-            for (rb, _), (ra, _) in zip(hb, ha):
+            for (rb, _), (ra, _) in pairs:
                 if rb.version != ra.version:
-                    changed[(ra.kind, ra.name, rb.version, ra.version)] = ra
+                    changed[(ra.kind, ra.name, json.dumps(ra.info, sort_keys=True), rb.version, ra.version)] = ra
     return explained, changed
 
 
@@ -252,6 +258,10 @@ def untar(blob, nested=True, strip=True):
 
 
 class Mismatch(Exception):
+    pass
+
+
+class NotCovered(Exception):
     pass
 
 
@@ -390,9 +400,52 @@ def build_files(files):
     return {p: t for p, t in files.items() if BUILD.search(p) and not NOT_BUILD.search(p)}
 
 
+KUSTOMIZE_LISTS = ("resources", "bases", "components", "crds", "patchesStrategicMerge")
+KUSTOMIZATIONS = ("kustomization.yaml", "kustomization.yml", "Kustomization")
+
+
+def under(d):
+    return f"{d}/" if d else ""
+
+
+def kustomize_entries(doc):
+    entries = [e for key in KUSTOMIZE_LISTS for e in doc.get(key) or [] if isinstance(e, str)]
+    entries += [p["path"] for key in ("patches", "patchesJson6902") for p in doc.get(key) or [] if isinstance(p, dict) and p.get("path")]
+    for gen in (doc.get("configMapGenerator") or []) + (doc.get("secretGenerator") or []):
+        entries += [f.split("=", 1)[-1] for f in gen.get("files") or []] + list(gen.get("envs") or [])
+    return entries
+
+
 def source_files(files, path, single):
-    prefix = f"{path}/" if path else ""
-    found = {path: files[path]} if single and path in files else {p: t for p, t in files.items() if not single and p.startswith(prefix)}
+    if single:
+        if path not in files:
+            raise NotCovered(f"{path} isn't in the repository at that tag")
+        return {path: files[path]}
+    dirs, picked, queue = set(), set(), [path]
+    while queue:
+        d = queue.pop()
+        if d in dirs:
+            continue
+        dirs.add(d)
+        k = next((files[under(d) + n] for n in KUSTOMIZATIONS if files.get(under(d) + n)), None)
+        try:
+            doc = yaml.safe_load(k) if k else None
+        except yaml.YAMLError as e:
+            raise NotCovered(f"{under(d)}kustomization doesn't parse: {e}")
+        for e in kustomize_entries(doc) if isinstance(doc, dict) else []:
+            if "://" in e or e.startswith(("github.com/", "git@")):
+                raise NotCovered(f"{under(d)}kustomization loads another remote resource: {e}")
+            target = posixpath.normpath(posixpath.join(d, e))
+            target = "" if target == "." else target
+            if target == ".." or target.startswith("../"):
+                raise NotCovered(f"{under(d)}kustomization reaches outside the repository: {e}")
+            if target in files:
+                picked.add(target)
+            elif any(p.startswith(under(target)) for p in files):
+                queue.append(target)
+            else:
+                raise NotCovered(f"{under(d)}kustomization names {e}, which isn't in the repository at that tag")
+    found = {p: t for p, t in files.items() if p in picked or any(p.startswith(under(d)) for d in dirs)}
     if not found:
-        raise FileNotFoundError(f"{path or 'the repository root'} isn't in the repository at that tag")
+        raise NotCovered(f"{path or 'the repository root'} isn't in the repository at that tag")
     return found
