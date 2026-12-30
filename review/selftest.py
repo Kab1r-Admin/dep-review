@@ -101,6 +101,18 @@ def unit(root):
     env = ENV.replace("2026.5.6", "2026.5.7").replace("ed120caf", "0000caf0")
     explained, changed = explain(ENV, env, references("v.env", ENV, catalog), references("v.env", env, catalog))
     results.append(check("annotated env pair explained as one image", explained and len(changed) == 1))
+    flow = 'resources: ["https://raw.githubusercontent.com/acme/op/v1/rbac.yaml", "https://raw.githubusercontent.com/acme/op/v1/deploy%20files/app.yaml"]\n'
+    flow2 = flow.replace("/v1/", "/v2/")
+    explained, changed = explain(flow, flow2, references("k.yaml", flow, catalog), references("k.yaml", flow2, catalog))
+    paths = sorted(r.info["path"] for r in changed.values())
+    results.append(check("every reference on one line is kept", explained and paths == ["deploy files/app.yaml", "rbac.yaml"]))
+    grouped = "# renovate: datasource=docker depName=alpine\nALPINE_VERSION=3.20\nPYTHON_VERSION=3.12\n"
+    bumped = grouped.replace("3.12", "3.13")
+    results.append(check("annotation stops at the next variable group", not explain(grouped, bumped, references("v.env", grouped, catalog), references("v.env", bumped, catalog))[0]))
+    oci = "apiVersion: source.toolkit.fluxcd.io/v1\nkind: OCIRepository\nmetadata:\n  name: x\nspec:\n  url: oci://ghcr.io/acme/manifests\n  ref:\n    tag: v1\n  layerSelector:\n    mediaType: application/vnd.acme.tar\n"
+    oci2 = oci.replace("tag: v1", "tag: v2")
+    _, changed = explain(oci, oci2, references("o.yaml", oci, catalog), references("o.yaml", oci2, catalog))
+    results.append(check("OCIRepository keeps its layer selector", [r.info.get("layer") for r in changed.values()] == ["application/vnd.acme.tar"]))
     return results
 
 

@@ -592,6 +592,8 @@ def main():
             fetch = lambda v: action_files(item.name, v)
         elif item.kind == "chart":
             fetch = lambda v: helm_chart(item.src["source"], item.src["chart"], v, registry)
+        elif item.kind == "oci":
+            fetch = lambda v: registry.artifact(item.name, v, item.src.get("layer"))
         elif item.kind == "source":
             fetch = lambda v: source_files(action_files(item.src["repo"], v), item.src["path"], item.src["file"])
         else:

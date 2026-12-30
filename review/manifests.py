@@ -103,15 +103,17 @@ def references(path, text, catalog):
             version = m["ref"][len(name):].lstrip(":")
             refs.append(Ref("image", name, version, {i: version}))
         for m in GITHUB_REF.finditer(line):
-            sub = (m["path"] or "").strip("/")
+            sub = urllib.parse.unquote(m["path"] or "").strip("/")
             refs.append(Ref("source", f"{m['repo']}/{sub}".rstrip("/"), m["ref"], {i: m["ref"]}, {"repo": m["repo"], "path": sub, "file": False}))
         for m in RAW.finditer(line):
-            refs.append(Ref("source", f"{m['repo']}/{m['path']}", m["ref"], {i: m["ref"]}, {"repo": m["repo"], "path": m["path"], "file": True}))
+            sub = urllib.parse.unquote(m["path"])
+            refs.append(Ref("source", f"{m['repo']}/{sub}", m["ref"], {i: m["ref"]}, {"repo": m["repo"], "path": sub, "file": True}))
         if (m := ANNOTATION.search(line)) and m["ds"] == "docker":
-            found = {}
+            found, group = {}, None
             for j in range(i + 1, len(lines)):
-                if not (kv := ENV.match(lines[j].strip())):
+                if not (kv := ENV.match(lines[j].strip())) or group not in (None, kv["key"].rsplit("_", 1)[0]):
                     break
+                group = kv["key"].rsplit("_", 1)[0]
                 if DIGEST.fullmatch(kv["value"]):
                     found["digest"] = (kv["value"], j)
                 elif kv["key"].endswith(("_VERSION", "_TAG")):
@@ -154,7 +156,8 @@ def references(path, text, catalog):
             tag = str(spec["ref"]["tag"])
             line = next((b["tag"][1] for b in mappings(chunk, start) if b.get("tag", ("",))[0] == tag), None)
             if line is not None:
-                refs.append(Ref("image", str(spec.get("url", "")).removeprefix("oci://"), tag, {line: tag}))
+                layer = (spec.get("layerSelector") or {}).get("mediaType")
+                refs.append(Ref("oci", str(spec.get("url", "")).removeprefix("oci://"), tag, {line: tag}, {"layer": layer}))
     return refs
 
 
@@ -193,8 +196,11 @@ class Catalog:
 
 def explain(before, after, refs_before, refs_after):
     b, a = before.splitlines(), after.splitlines()
-    at_b = {i: (r, t) for r in refs_before for i, t in r.lines.items()}
-    at_a = {j: (r, t) for r in refs_after for j, t in r.lines.items()}
+    at_b, at_a = {}, {}
+    for at, refs in ((at_b, refs_before), (at_a, refs_after)):
+        for r in refs:
+            for i, t in r.lines.items():
+                at.setdefault(i, []).append((r, t))
     changed, explained = {}, True
     for op, i1, i2, j1, j2 in difflib.SequenceMatcher(None, b, a, autojunk=False).get_opcodes():
         if op == "equal":
@@ -203,12 +209,18 @@ def explain(before, after, refs_before, refs_after):
             explained = False
             continue
         for i, j in zip(range(i1, i2), range(j1, j2)):
-            hb, ha = at_b.get(i), at_a.get(j)
-            if not (hb and ha and (hb[0].kind, hb[0].name) == (ha[0].kind, ha[0].name) and a[j].replace(ha[1], hb[1]) == b[i]):
+            hb, ha = at_b.get(i, []), at_a.get(j, [])
+            line = a[j]
+            for (rb, tb), (ra, ta) in zip(hb, ha):
+                line = line.replace(ta, tb)
+            if not (hb and len(hb) == len(ha) and line == b[i]) or any(
+                (rb.kind, rb.name) != (ra.kind, ra.name) for (rb, _), (ra, _) in zip(hb, ha)
+            ):
                 explained = False
                 continue
-            if hb[0].version != ha[0].version:
-                changed[(ha[0].kind, ha[0].name, hb[0].version, ha[0].version)] = ha[0]
+            for (rb, _), (ra, _) in zip(hb, ha):
+                if rb.version != ra.version:
+                    changed[(ra.kind, ra.name, rb.version, ra.version)] = ra
     return explained, changed
 
 
@@ -330,6 +342,16 @@ class Registry:
         return out
 
 
+    def artifact(self, name, version, media=None):
+        tag, digest = image_version(version)
+        _, manifest = self.manifest(name, digest or tag)
+        layers = manifest.get("layers") or []
+        layer = next((lay for lay in layers if lay.get("mediaType") == media), None) if media else (layers or [None])[0]
+        if layer is None:
+            raise Mismatch(f"{name}:{version} has no layer {media or ''} for Flux to extract".replace("  ", " "))
+        return untar(self.blob(name, layer["digest"]), nested=False, strip=False)
+
+
 INDEX_LOCK = threading.Lock()
 INDEX_CACHE = {}
 
@@ -369,7 +391,8 @@ def build_files(files):
 
 
 def source_files(files, path, single):
-    if single:
-        return {path: files[path]} if path in files else {}
     prefix = f"{path}/" if path else ""
-    return {p: t for p, t in files.items() if p.startswith(prefix)}
+    found = {path: files[path]} if single and path in files else {p: t for p, t in files.items() if not single and p.startswith(prefix)}
+    if not found:
+        raise FileNotFoundError(f"{path or 'the repository root'} isn't in the repository at that tag")
+    return found
