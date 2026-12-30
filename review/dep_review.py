@@ -79,6 +79,7 @@ PACKAGE_RISKY = re.compile(
     r"|https?://|\bfetch\(|XMLHttpRequest|net\.|socket|process\.env|os\.environ|os\.Getenv|base64|[A-Za-z0-9+/=]{120,}"
 )
 EXACT = re.compile(r"v?\d+(\.\d+)*([-+][\w.+-]*)?")
+PEP440 = re.compile(r"(\d+!)?\d+(\.\d+)*((a|b|rc)\d+)?(\.post\d+)?(\.dev\d+)?(\+[a-z0-9.]+)?", re.I)
 GIT_SOURCES = ("github-tags", "github-releases", "github-digest", "git-tags", "git-refs")
 GITHUB_REPO = re.compile(r"(?:https://github\.com/|git@github\.com:|github\.com/)?([\w.-]+/[\w.-]+?)(?:\.git)?/?")
 PACKAGES = {"crate": "crate", "npm": "npm", "pypi": "pypi", "go": "go"}
@@ -280,11 +281,13 @@ def pieces(old, new, kind="crate"):
             if binary
             else "".join(difflib.unified_diff(a.splitlines(True), b.splitlines(True), f"a/{path}", f"b/{path}", n=3))
         )
-        key = hashlib.sha256(text.split("\n", 2)[-1].encode()).hexdigest()
+        opaque = binary and not (LIGHT.search(path) or MEDIA.search(path))
+        body = f"{a}\0{b}" if binary else text.split("\n", 2)[-1]
+        key = hashlib.sha256(body.encode()).hexdigest()
         if key in seen:
-            dupes.append(f"{path} (same change as {seen[key]})")
+            dupes.append(f"{path} (same change as {seen[key].path})")
+            seen[key].opaque |= opaque
             continue
-        seen[key] = path
         light = bool(LIGHT.search(path))
         added = "\n".join(line for line in text.splitlines() if line.startswith("+"))
         pattern = RISKY if cargo else PACKAGE_RISKY if package else K8S_RISKY
@@ -295,7 +298,8 @@ def pieces(old, new, kind="crate"):
             or (package and bool(BUILD.search(path)))
             or (not light and (binary or (proc_macro and path.startswith("src/")) or pattern.search(added)))
         )
-        out.append(Piece(path, text, 0 if risky else 2 if light else 1, binary and not (light or MEDIA.search(path))))
+        seen[key] = Piece(path, text, 0 if risky else 2 if light else 1, opaque)
+        out.append(seen[key])
     return out, dupes
 
 
@@ -467,9 +471,9 @@ def toolchain_items(repo, base, head, files):
     return items
 
 
-def pinned(raw):
+def pinned(raw, datasource=None):
     v = (raw.get("lockedVersion") or raw.get("currentValue") or "").strip().removeprefix("==").removeprefix("=")
-    return v if EXACT.fullmatch(v) else None
+    return v if (PEP440 if datasource == "pypi" else EXACT).fullmatch(v) else None
 
 
 def image_ref(raw):
@@ -477,13 +481,15 @@ def image_ref(raw):
     return f"{value or ''}@{digest}" if digest else value
 
 
-def source_path(repo, version, text):
-    for line in text.splitlines():
+def source_path(repo, version, text, before="", match=None):
+    olds = set(before.splitlines())
+    lines = [match] if match else [line for line in text.splitlines() if line not in olds]
+    found = set()
+    for line in lines:
         for m in (*GITHUB_REF.finditer(line), *RAW.finditer(line)):
             if m["repo"].lower() == repo.lower() and m["ref"] == version:
-                sub = urllib.parse.unquote(m["path"] or "").strip("/").replace("//", "/")
-                return {"path": sub, "file": m.re is RAW, "build": False}
-    return {"path": "", "file": False, "build": True}
+                found.add((urllib.parse.unquote(m["path"] or "").strip("/").replace("//", "/"), m.re is RAW))
+    return {"paths": sorted(found), "build": not found}
 
 
 def dep_item(x, y, read):
@@ -503,10 +509,11 @@ def dep_item(x, y, read):
         old, new = a.get("currentDigest") or a.get("currentValue"), b.get("currentDigest") or b.get("currentValue")
         if y.manager == "github-actions" or b.get("depType") == "action":
             return Item("action", m[1], old, new)
-        return Item("source", m[1], old, new, src={"repo": m[1], **source_path(m[1], b.get("currentValue"), read(y.file, "head"))})
+        where = source_path(m[1], b.get("currentValue"), read(y.file, "head"), read(y.file, "base"), b.get("replaceString"))
+        return Item("source", m[1], old, new, src={"repo": m[1], **where})
     if ds in PACKAGES:
-        item = Item(PACKAGES[ds], name, pinned(a), pinned(b) or b.get("currentValue") or "")
-        if (a and not item.old) or not pinned(b):
+        item = Item(PACKAGES[ds], name, pinned(a, ds), pinned(b, ds) or b.get("currentValue") or "")
+        if (a and not item.old) or not pinned(b, ds):
             item.outcome = "human"
             item.note = "Renovate changed a version range, not one pinned version, so there's no single release to review."
         return item
@@ -678,9 +685,13 @@ def main():
         elif item.kind == "source" and item.src["build"]:
             fetch = lambda v: build_files(repo_files(item.src["repo"], v))
         elif item.kind == "source":
-            fetch = lambda v: source_files(
-                repo_files(item.src["repo"], v), item.src["path"], item.src["file"], lambda r, t: retrying(repo_files, r, t)
-            )
+            fetch = lambda v: {
+                k: t
+                for path, single in item.src["paths"]
+                for k, t in source_files(
+                    repo_files(item.src["repo"], v), path, single, lambda r, t: retrying(repo_files, r, t)
+                ).items()
+            }
         else:
             fetch = lambda v: item.src["new" if v == item.new else "old"]
         old = retrying(fetch, item.old) if item.old else {}

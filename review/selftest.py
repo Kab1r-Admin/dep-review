@@ -103,8 +103,24 @@ def unit():
         ),
         check(
             "a GitHub path is found on the dependency's line",
-            d.source_path("acme/app", "v2", "- https://github.com/acme/app/config/crd?ref=v2\n") == {"path": "config/crd", "file": False, "build": False},
+            d.source_path("acme/app", "v2", "- https://github.com/acme/app/config/crd?ref=v2\n") == {"paths": [("config/crd", False)], "build": False},
         ),
+        check(
+            "the path comes from the reference that changed",
+            d.source_path(
+                "acme/app", "v2",
+                "- https://github.com/acme/app/safe?ref=v2\n- https://github.com/acme/app/rbac?ref=v2\n",
+                "- https://github.com/acme/app/safe?ref=v2\n- https://github.com/acme/app/rbac?ref=v1\n",
+            )["paths"] == [("rbac", False)],
+        ),
+        check(
+            "a native binary beside an image change is still caught",
+            any(p.opaque for p in d.pieces(
+                {"a.png": text_or_binary(b"\0a"), "native.node": text_or_binary(b"\0c")},
+                {"a.png": text_or_binary(b"\0b"), "native.node": text_or_binary(b"\0d")}, "npm",
+            )[0]),
+        ),
+        check("Python pre and post releases count as pinned", all(d.pinned({"currentValue": f"=={v}"}, "pypi") for v in ("1.2.3rc1", "1.2.3.post1", "1.2.3.dev1", "1!2.0"))),
         check("a release with no path reviews build files", d.source_path("acme/app", "v2", "X_VERSION=v2\n")["build"]),
     ]
 
@@ -151,7 +167,7 @@ def renovate():
         return [
             check("Renovate's extraction explains every update in the fixture", not result.unexplained),
             check("each ecosystem maps to its review", want <= set(kinds)),
-            check("a kustomize remote keeps its path", bool(crd) and crd.src.get("path") == "config/crd/gateway-api/standard"),
+            check("a kustomize remote keeps its path", bool(crd) and crd.src.get("paths") == [("config/crd/gateway-api/standard", False)]),
             check("a tampered Dockerfile is not explained", list(bad.unexplained) == ["Dockerfile"]),
             check("artifact managers are listed", {"npm", "flux", "gomod"} <= regen),
         ]
