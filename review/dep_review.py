@@ -21,6 +21,7 @@ from pathlib import Path
 import anthropic
 
 from manifests import (
+    LOCKFILE,
     MANIFEST_FILE,
     Catalog,
     Mismatch,
@@ -272,7 +273,7 @@ def pieces(old, new, kind="crate"):
         light = bool(LIGHT.search(path))
         added = "\n".join(line for line in text.splitlines() if line.startswith("+"))
         risky = (
-            kind == "image"
+            (kind == "image" and not LOCKFILE.search(path))
             or (cargo and (Path(path).name in ("build.rs", "Cargo.toml") or path.startswith("build/")))
             or (
                 not light
