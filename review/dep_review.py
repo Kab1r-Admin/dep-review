@@ -544,12 +544,20 @@ def review_image(item, registry, reviewer):
     if new["tag_digest"] and new["tag_digest"] != new["digest"]:
         notes.append("The tag has since moved to a newer image; the pinned digest is what deploys.")
     labels = old["labels"] if old else {}
-    src_old, src_new = source_label(labels), source_label(new["labels"])
-    if src_old and src_new and src_old != src_new:
+    olds = {source_label(p) for p in (old["platforms"] if old else [])} - {None}
+    news = {source_label(p) for p in new["platforms"]} - {None}
+    revs = {revision_label(p) for p in new["platforms"]}
+    concerns = []
+    if len(news) > 1 or len(revs) > 1:
+        concerns.append("The image's platforms name different source repositories or commits.")
+    if olds and news - olds:
+        concerns.append(f"The image says it was built from {', '.join(sorted(news))}, but the version it replaces said {', '.join(sorted(olds))}.")
+    if concerns:
         item.outcome = "flag"
         item.note = " ".join(notes)
-        item.concerns = [{"file": "image labels", "concern": f"The image says it was built from {src_new}, but the version it replaces said {src_old}."}]
+        item.concerns = [{"file": "image labels", "concern": c} for c in concerns]
         return
+    src_new = source_label(new["labels"])
     rev_old, rev_new = revision_label(labels), revision_label(new["labels"])
     if src_new and rev_old and rev_new and rev_old != rev_new:
         old_files = build_files(retrying(action_files, src_new, rev_old))

@@ -108,6 +108,7 @@ def live():
     reg, results = Registry(), []
     old = reg.inspect("alpine", "3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf")
     results.append(check("docker hub image resolves by digest", old["digest"].startswith("sha256:")))
+    results.append(check("every platform of a multi-platform image is read", len(old["platforms"]) > 1))
     flux_old = reg.inspect("ghcr.io/fluxcd/source-controller", "v1.9.6")
     flux_new = reg.inspect("ghcr.io/fluxcd/source-controller", "v1.10.3")
     src, ro, rn = source_label(flux_new["labels"]), revision_label(flux_old["labels"]), revision_label(flux_new["labels"])
