@@ -20,7 +20,7 @@ KEYVAL = re.compile(
     r"^(?P<indent>\s*)(?P<dash>-\s+)?(?P<key>[\w.-]+):\s*(?:&\w+\s+)?[\"']?(?P<value>[^\s\"'#]*)[\"']?\s*(?:#.*)?$"
 )
 GITHUB_REF = re.compile(
-    r"https://github\.com/(?P<repo>[\w.-]+/[\w.-]+?)(?:\.git)?(?P<path>/[^?\s\"']*)?\?ref=(?P<ref>[\w.-]+)"
+    r"https://github\.com/(?P<repo>[\w.-]+/[\w.-]+?)(?:\.git)?(?P<path>/[^?\s\"']*)?\?(?:[^\s\"'#]*&)?ref=(?P<ref>[\w.-]+)"
 )
 RAW = re.compile(r"https://raw\.githubusercontent\.com/(?P<repo>[\w.-]+/[\w.-]+)/(?P<ref>[\w.-]+)/(?P<path>[^\s\"'?#]+)")
 ANNOTATION = re.compile(r"#\s*renovate:\s*datasource=(?P<ds>\S+)\s+depName=(?P<dep>\S+)")
@@ -416,12 +416,21 @@ def kustomize_entries(doc):
     return entries
 
 
-def source_files(files, path, single):
+def remote_files(entry, fetch, depth):
+    if fetch and depth < 3 and (m := GITHUB_REF.fullmatch(entry) or RAW.fullmatch(entry)):
+        single = m.re is RAW
+        sub = urllib.parse.unquote(m["path"] or "").strip("/")
+        nested = source_files(fetch(m["repo"], m["ref"]), sub, single, fetch, depth + 1)
+        return {f"github.com/{m['repo']}/{k}": v for k, v in nested.items()}
+    raise NotCovered(f"loads a remote resource this review can't follow: {entry}")
+
+
+def source_files(files, path, single, fetch=None, depth=0):
     if single:
         if path not in files:
             raise NotCovered(f"{path} isn't in the repository at that tag")
         return {path: files[path]}
-    dirs, picked, queue = set(), set(), [path]
+    dirs, picked, queue, remote = set(), set(), [path], {}
     while queue:
         d = queue.pop()
         if d in dirs:
@@ -434,7 +443,8 @@ def source_files(files, path, single):
             raise NotCovered(f"{under(d)}kustomization doesn't parse: {e}")
         for e in kustomize_entries(doc) if isinstance(doc, dict) else []:
             if "://" in e or e.startswith(("github.com/", "git@")):
-                raise NotCovered(f"{under(d)}kustomization loads another remote resource: {e}")
+                remote.update(remote_files(e, fetch, depth))
+                continue
             target = posixpath.normpath(posixpath.join(d, e))
             target = "" if target == "." else target
             if target == ".." or target.startswith("../"):
@@ -448,4 +458,4 @@ def source_files(files, path, single):
     found = {p: t for p, t in files.items() if p in picked or any(p.startswith(under(d)) for d in dirs)}
     if not found:
         raise NotCovered(f"{path or 'the repository root'} isn't in the repository at that tag")
-    return found
+    return found | remote

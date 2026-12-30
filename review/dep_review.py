@@ -1,4 +1,5 @@
 import difflib
+import functools
 import hashlib
 import io
 import json
@@ -233,6 +234,7 @@ def crate_files(name, version):
         return tar_files(r.read())
 
 
+@functools.lru_cache(maxsize=8)
 def repo_files(repo, ref):
     return untar(gh(f"repos/{repo}/tarball/{ref}", accept="application/vnd.github.raw"), nested=False)
 
@@ -602,7 +604,9 @@ def main():
         elif item.kind == "oci":
             fetch = lambda v: registry.artifact(item.name, v, item.src.get("layer"))
         elif item.kind == "source":
-            fetch = lambda v: source_files(repo_files(item.src["repo"], v), item.src["path"], item.src["file"])
+            fetch = lambda v: source_files(
+                repo_files(item.src["repo"], v), item.src["path"], item.src["file"], lambda r, t: retrying(repo_files, r, t)
+            )
         else:
             fetch = lambda v: item.src["new" if v == item.new else "old"]
         old = retrying(fetch, item.old) if item.old else {}

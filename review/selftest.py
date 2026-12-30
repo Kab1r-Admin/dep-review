@@ -149,10 +149,11 @@ def live():
         sub = sorted({p.split("/")[1] for p in fb if p.startswith("charts/")})
         print(f"     {chart}: {len(fb)} files, {len(ps)} changed, {len(d.chunks(ps))} parts, subcharts {sub[:8]}")
         results.append(check(f"chart {chart} {a} -> {b}", len(fb) > 0 and len(ps) > 0))
-    fa = source_files(d.repo_files("nginx/nginx-gateway-fabric", "v2.7.2"), "config/crd/gateway-api/experimental", False)
-    fb = source_files(d.repo_files("nginx/nginx-gateway-fabric", "v2.9.2"), "config/crd/gateway-api/experimental", False)
-    print(f"     gateway api crds: {len(fa)} -> {len(fb)} files")
-    results.append(check("github path at two tags", len(fb) > 0))
+    fa = source_files(d.repo_files("nginx/nginx-gateway-fabric", "v2.7.2"), "config/crd/gateway-api/experimental", False, d.repo_files)
+    fb = source_files(d.repo_files("nginx/nginx-gateway-fabric", "v2.9.2"), "config/crd/gateway-api/experimental", False, d.repo_files)
+    nested = sorted({p.split("/")[2] for p in fb if p.startswith("github.com/")})
+    print(f"     gateway api crds: {len(fa)} -> {len(fb)} files, remote repositories followed: {nested}")
+    results.append(check("github path at two tags, with the remote resources it loads", len(fb) > 1 and bool(nested)))
     return results
 
 
