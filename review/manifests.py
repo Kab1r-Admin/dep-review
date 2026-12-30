@@ -37,6 +37,7 @@ HELM_CONFIG = "application/vnd.cncf.helm.config.v1+json"
 HELM_CHART = "application/vnd.cncf.helm.chart.content.v1.tar+gzip"
 FLUX_CONTENT = "application/vnd.cncf.flux.content.v1.tar+gzip"
 INDEXES = ("application/vnd.oci.image.index.v1+json", "application/vnd.docker.distribution.manifest.list.v2+json")
+AGENT = {"User-Agent": "dep-review (+https://github.com/Kab1r-Admin/dep-review)"}
 ACCEPT = ", ".join(
     INDEXES + ("application/vnd.oci.image.manifest.v1+json", "application/vnd.docker.distribution.manifest.v2+json")
 )
@@ -216,7 +217,7 @@ def flux_generated(text):
 
 
 def fetch(url, accept=None, timeout=120):
-    req = urllib.request.Request(url, headers={"Accept": accept} if accept else {})
+    req = urllib.request.Request(url, headers=AGENT | ({"Accept": accept} if accept else {}))
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return r.read(), r.headers
 
@@ -262,7 +263,7 @@ class Registry:
 
     def get(self, name, path, accept, retried=False):
         host, repo = self.locate(name)
-        headers = {"Accept": accept}
+        headers = AGENT | {"Accept": accept}
         if tok := self.tokens.get((host, repo)):
             headers["Authorization"] = f"Bearer {tok}"
         try:
