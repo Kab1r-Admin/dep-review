@@ -132,6 +132,9 @@ def unit(root):
     local2 = local.replace("tag: 1.0.0", "tag: 1.1.0")
     explained, changed = explain(local, local2, references("h.yaml", local, catalog), references("h.yaml", local2, catalog))
     results.append(check("HelmRelease with a local chart and no version", explained and [k[0] for k in changed] == ["image"]))
+    files["overlays/prod/kustomization.yaml"] += "transformers:\n- ../../shared/transform.yaml\n"
+    files["shared/transform.yaml"] = "kind: ImageTagTransformer\n"
+    results.append(check("kustomize transformers are followed", "shared/transform.yaml" in source_files(files, "overlays/prod", False)))
     return results
 
 

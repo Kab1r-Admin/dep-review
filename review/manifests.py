@@ -373,7 +373,7 @@ INDEX_CACHE = {}
 def helm_chart(source, chart, version, registry):
     url, kind = source
     if kind == "oci":
-        art = registry.inspect(f"{url.removeprefix('oci://').rstrip('/')}/{chart}", version)["artifact"]
+        art = registry.inspect(f"{url.removeprefix('oci://').rstrip('/')}/{chart}", version.replace("+", "_"))["artifact"]
         if art is None:
             raise Mismatch(f"{url}/{chart}:{version} isn't a Helm chart")
         return art
@@ -404,7 +404,10 @@ def build_files(files):
     return {p: t for p, t in files.items() if BUILD.search(p) and not NOT_BUILD.search(p)}
 
 
-KUSTOMIZE_LISTS = ("resources", "bases", "components", "crds", "patchesStrategicMerge")
+KUSTOMIZE_LISTS = (
+    "resources", "bases", "components", "crds", "patchesStrategicMerge",
+    "transformers", "generators", "validators", "configurations",
+)
 KUSTOMIZATIONS = ("kustomization.yaml", "kustomization.yml", "Kustomization")
 
 
@@ -414,7 +417,13 @@ def under(d):
 
 def kustomize_entries(doc):
     entries = [e for key in KUSTOMIZE_LISTS for e in doc.get(key) or [] if isinstance(e, str)]
-    entries += [p["path"] for key in ("patches", "patchesJson6902") for p in doc.get(key) or [] if isinstance(p, dict) and p.get("path")]
+    entries += [
+        p["path"] for key in ("patches", "patchesJson6902", "replacements") for p in doc.get(key) or [] if isinstance(p, dict) and p.get("path")
+    ]
+    if isinstance(doc.get("openapi"), dict) and doc["openapi"].get("path"):
+        entries.append(doc["openapi"]["path"])
+    if doc.get("helmCharts") or doc.get("helmChartInflationGenerator"):
+        raise NotCovered("kustomization inflates Helm charts this review doesn't fetch")
     for gen in (doc.get("configMapGenerator") or []) + (doc.get("secretGenerator") or []):
         entries += [f.split("=", 1)[-1] for f in gen.get("files") or []] + list(gen.get("envs") or [])
     return entries
