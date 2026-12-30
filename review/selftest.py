@@ -1,0 +1,144 @@
+import os
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).parent))
+os.environ.setdefault("GITHUB_TOKEN", "")
+
+import dep_review as d
+from manifests import Catalog, Registry, build_files, explain, helm_chart, references, revision_label, source_files, source_label
+
+REPOS = """\
+apiVersion: source.toolkit.fluxcd.io/v1
+kind: HelmRepository
+metadata:
+  name: jetstack
+  namespace: flux-system
+spec:
+  url: https://charts.jetstack.io
+---
+apiVersion: source.toolkit.fluxcd.io/v1
+kind: HelmRepository
+metadata:
+  name: common
+  namespace: flux-system
+spec:
+  type: oci
+  url: oci://ghcr.io/bjw-s-labs/helm
+"""
+
+RELEASE = """\
+apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata:
+  name: demo
+  namespace: demo
+spec:
+  chart:
+    spec:
+      chart: &chart app-template
+      version: 5.3.0
+      sourceRef:
+        kind: HelmRepository
+        name: common
+        namespace: flux-system
+  values:
+    controllers:
+      main:
+        containers:
+          main:
+            image:
+              repository: alpine
+              tag: 3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
+          side:
+            image: ghcr.io/fluxcd/source-controller:v1.9.6
+---
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+- https://github.com/nginx/nginx-gateway-fabric/config/crd/gateway-api/experimental?ref=v2.7.2
+"""
+
+ENV = """\
+# renovate: datasource=docker depName=ghcr.io/goauthentik/server
+AUTHENTIK_IMAGE=ghcr.io/goauthentik/server
+AUTHENTIK_VERSION=2026.5.6
+AUTHENTIK_DIGEST=sha256:ed120caf710ccf82ef0026f0bc74e51615bc95ebff228a7a2d6fc60c441c3868
+"""
+
+
+def check(name, ok):
+    print(f"{'ok  ' if ok else 'FAIL'} {name}")
+    return ok
+
+
+def unit(root):
+    (root / "repos.yaml").write_text(REPOS)
+    catalog = Catalog(root)
+    after = (
+        RELEASE.replace("version: 5.3.0", "version: 5.4.0")
+        .replace("3.24@sha256:f59a", "3.25@sha256:dea0")
+        .replace("ref=v2.7.2", "ref=v2.9.2")
+    )
+    explained, changed = explain(RELEASE, after, references("r.yaml", RELEASE, catalog), references("r.yaml", after, catalog))
+    kinds = sorted(k[0] for k in changed)
+    results = [
+        check("release changes explained", explained),
+        check("release finds chart, image and source", kinds == ["chart", "image", "source"]),
+        check(
+            "chart resolves to its OCI repository",
+            any(r.info.get("source") == ("oci://ghcr.io/bjw-s-labs/helm", "oci") for r in changed.values()),
+        ),
+    ]
+    swapped = RELEASE.replace("repository: alpine", "repository: example/alpine")
+    results.append(
+        check("changed image name is not explained", not explain(RELEASE, swapped, references("r.yaml", RELEASE, catalog), references("r.yaml", swapped, catalog))[0])
+    )
+    extra = after + "  extra: line\n"
+    results.append(
+        check("extra line is not explained", not explain(RELEASE, extra, references("r.yaml", RELEASE, catalog), references("r.yaml", extra, catalog))[0])
+    )
+    env = ENV.replace("2026.5.6", "2026.5.7").replace("ed120caf", "0000caf0")
+    explained, changed = explain(ENV, env, references("v.env", ENV, catalog), references("v.env", env, catalog))
+    results.append(check("annotated env pair explained as one image", explained and len(changed) == 1))
+    return results
+
+
+def live():
+    reg, results = Registry(), []
+    old = reg.inspect("alpine", "3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf")
+    results.append(check("docker hub image resolves by digest", old["digest"].startswith("sha256:")))
+    flux_old = reg.inspect("ghcr.io/fluxcd/source-controller", "v1.9.6")
+    flux_new = reg.inspect("ghcr.io/fluxcd/source-controller", "v1.10.3")
+    src, ro, rn = source_label(flux_new["labels"]), revision_label(flux_old["labels"]), revision_label(flux_new["labels"])
+    print(f"     source-controller labels: {src} {ro} {rn}")
+    results.append(check("ghcr image has source and revision labels", bool(src and ro and rn)))
+    if results[-1]:
+        ps, _ = d.pieces(build_files(d.action_files(src, ro)), build_files(d.action_files(src, rn)), "image")
+        print(f"     build files changed: {[p.path for p in ps][:10]}")
+        results.append(check("build files diff", len(ps) > 0))
+    for source, chart, a, b in [
+        (("oci://ghcr.io/bjw-s-labs/helm", "oci"), "app-template", "5.3.0", "5.4.0"),
+        (("https://charts.jetstack.io", "default"), "cert-manager", "v1.21.2", "v1.22.0"),
+        (("https://helm-charts.newrelic.com", "default"), "nri-bundle", "8.0.32", "8.0.40"),
+    ]:
+        fa, fb = helm_chart(source, chart, a, reg), helm_chart(source, chart, b, reg)
+        ps, _ = d.pieces(fa, fb, "chart")
+        sub = sorted({p.split("/")[1] for p in fb if p.startswith("charts/")})
+        print(f"     {chart}: {len(fb)} files, {len(ps)} changed, {len(d.chunks(ps))} parts, subcharts {sub[:8]}")
+        results.append(check(f"chart {chart} {a} -> {b}", len(fb) > 0 and len(ps) > 0))
+    fa = source_files(d.action_files("nginx/nginx-gateway-fabric", "v2.7.2"), "config/crd/gateway-api/experimental", False)
+    fb = source_files(d.action_files("nginx/nginx-gateway-fabric", "v2.9.2"), "config/crd/gateway-api/experimental", False)
+    print(f"     gateway api crds: {len(fa)} -> {len(fb)} files")
+    results.append(check("github path at two tags", len(fb) > 0))
+    return results
+
+
+if __name__ == "__main__":
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as tmp:
+        results = unit(Path(tmp))
+    if "--live" in sys.argv:
+        results += live()
+    sys.exit(0 if all(results) else 1)
