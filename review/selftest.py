@@ -125,6 +125,9 @@ def unit(root):
     alias = "a:\n  image:\n    repository: acme/front\n    tag: &release v1\nb:\n  image:\n    repository: acme/worker\n    tag: *release\n"
     alias2 = alias.replace("&release v1", "&release v2")
     results.append(check("a changed YAML anchor that is used elsewhere is not explained", not explain(alias, alias2, references("y.yaml", alias, catalog), references("y.yaml", alias2, catalog))[0]))
+    slash = "resources:\n- https://github.com/acme/app/config?ref=v1/production\n"
+    slash2 = slash.replace("v1/", "v2/")
+    results.append(check("a GitHub ref with a slash is not explained", not explain(slash, slash2, references("k.yaml", slash, catalog), references("k.yaml", slash2, catalog))[0]))
     return results
 
 

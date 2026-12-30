@@ -20,7 +20,7 @@ KEYVAL = re.compile(
     r"^(?P<indent>\s*)(?P<dash>-\s+)?(?P<key>[\w.-]+):\s*(?:&\w+\s+)?[\"']?(?P<value>[^\s\"'#]*)[\"']?\s*(?:#.*)?$"
 )
 GITHUB_REF = re.compile(
-    r"https://github\.com/(?P<repo>[\w.-]+/[\w.-]+?)(?:\.git)?(?P<path>/[^?\s\"']*)?\?(?:[^\s\"'#]*&)?ref=(?P<ref>[\w.-]+)"
+    r"https://github\.com/(?P<repo>[\w.-]+/[\w.-]+?)(?:\.git)?(?P<path>/[^?\s\"']*)?\?(?:[^\s\"'#]*&)?ref=(?P<ref>[\w.-]+)(?=$|[&#\s\"'\],])"
 )
 RAW = re.compile(r"https://raw\.githubusercontent\.com/(?P<repo>[\w.-]+/[\w.-]+)/(?P<ref>[\w.-]+)/(?P<path>[^\s\"'?#]+)")
 ANNOTATION = re.compile(r"#\s*renovate:\s*datasource=(?P<ds>\S+)\s+depName=(?P<dep>\S+)")
