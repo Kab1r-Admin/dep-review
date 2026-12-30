@@ -122,6 +122,9 @@ def unit(root):
     results.append(check("two OCIRepository layers stay two reviews", len(changed) == 2))
     files = {"overlays/prod/kustomization.yaml": "resources:\n- ../../base\n", "base/kustomization.yaml": "resources:\n- deployment.yaml\n", "base/deployment.yaml": "x", "docs/a.md": "y"}
     results.append(check("kustomize overlay brings its base", sorted(source_files(files, "overlays/prod", False)) == ["base/deployment.yaml", "base/kustomization.yaml", "overlays/prod/kustomization.yaml"]))
+    alias = "a:\n  image:\n    repository: acme/front\n    tag: &release v1\nb:\n  image:\n    repository: acme/worker\n    tag: *release\n"
+    alias2 = alias.replace("&release v1", "&release v2")
+    results.append(check("a changed YAML anchor that is used elsewhere is not explained", not explain(alias, alias2, references("y.yaml", alias, catalog), references("y.yaml", alias2, catalog))[0]))
     return results
 
 
