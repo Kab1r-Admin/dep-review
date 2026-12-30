@@ -17,6 +17,8 @@ jobs:
       - run: |
           python3 -m venv "$RUNNER_TEMP/venv"
           "$RUNNER_TEMP/venv/bin/pip" install --quiet --require-hashes --only-binary :all: -r review/requirements.txt
-      - run: '"$RUNNER_TEMP/venv/bin/python" review/selftest.py --live'
+          review/renovate/install.sh "$RUNNER_TEMP/node"
+      - run: '"$RUNNER_TEMP/venv/bin/python" review/selftest.py --renovate --live'
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          DEP_REVIEW_NODE: ${{ runner.temp }}/node/bin/node

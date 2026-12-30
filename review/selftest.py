@@ -1,70 +1,60 @@
 import os
+import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
 os.environ.setdefault("GITHUB_TOKEN", "")
 
 import dep_review as d
-from manifests import Catalog, Registry, build_files, explain, helm_chart, references, revision_label, source_files, source_label
+import updates as u
+from sources import Registry, build_files, go_module, helm_chart, npm_package, pypi_package, revision_label, source_files, source_label
 
-REPOS = """\
-apiVersion: source.toolkit.fluxcd.io/v1
-kind: HelmRepository
-metadata:
-  name: jetstack
-  namespace: flux-system
-spec:
-  url: https://charts.jetstack.io
----
-apiVersion: source.toolkit.fluxcd.io/v1
-kind: HelmRepository
-metadata:
-  name: common
-  namespace: flux-system
-spec:
-  type: oci
-  url: oci://ghcr.io/bjw-s-labs/helm
+CONFIG = """\
+{
+  "extends": ["config:recommended"],
+  "flux": {"managerFilePatterns": ["/^k8s/.+\\\\.ya?ml$/"]},
+  "kubernetes": {"managerFilePatterns": ["/^k8s/.+\\\\.ya?ml$/"]},
+  "customManagers": [
+    {
+      "customType": "regex",
+      "managerFilePatterns": ["/\\\\.env$/"],
+      "matchStrings": ["# renovate: datasource=(?<datasource>\\\\S+) depName=(?<depName>\\\\S+)\\\\n\\\\w+_VERSION=(?<currentValue>\\\\S+)"]
+    }
+  ]
+}
 """
 
-RELEASE = """\
-apiVersion: helm.toolkit.fluxcd.io/v2
-kind: HelmRelease
-metadata:
-  name: demo
-  namespace: demo
-spec:
-  chart:
-    spec:
-      chart: &chart app-template
-      version: 5.3.0
-      sourceRef:
-        kind: HelmRepository
-        name: common
-        namespace: flux-system
-  values:
-    controllers:
-      main:
-        containers:
-          main:
-            image:
-              repository: alpine
-              tag: 3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
-          side:
-            image: ghcr.io/fluxcd/source-controller:v1.9.6
----
-apiVersion: kustomize.config.k8s.io/v1beta1
-kind: Kustomization
-resources:
-- https://github.com/nginx/nginx-gateway-fabric/config/crd/gateway-api/experimental?ref=v2.7.2
-"""
+BASE = {
+    "renovate.json": CONFIG,
+    "Dockerfile": "FROM alpine:3.20@sha256:beefed0000000000000000000000000000000000000000000000000000000001\nRUN apk add --no-cache curl\n",
+    "compose.yaml": "services:\n  db:\n    image: postgres:16.4\n    deploy:\n      replicas: 1\n",
+    ".github/workflows/ci.yml": "on: push\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0\n",
+    "package.json": '{\n  "name": "fixture",\n  "dependencies": {\n    "left-pad": "1.2.0"\n  }\n}\n',
+    "requirements.txt": "requests==2.32.3\n",
+    "go.mod": "module example.com/fixture\n\ngo 1.23\n\nrequire golang.org/x/text v0.20.0\n",
+    "tools.env": "# renovate: datasource=github-releases depName=kubernetes-sigs/kustomize\nKUSTOMIZE_VERSION=v5.4.3\n",
+    "k8s/repos.yaml": "apiVersion: source.toolkit.fluxcd.io/v1\nkind: HelmRepository\nmetadata:\n  name: jetstack\n  namespace: flux-system\nspec:\n  url: https://charts.jetstack.io\n",
+    "k8s/release.yaml": (
+        "apiVersion: helm.toolkit.fluxcd.io/v2\nkind: HelmRelease\nmetadata:\n  name: cert-manager\n  namespace: cert-manager\nspec:\n"
+        "  chart:\n    spec:\n      chart: cert-manager\n      version: v1.21.2\n      sourceRef:\n        kind: HelmRepository\n"
+        "        name: jetstack\n        namespace: flux-system\n  values:\n    replicaCount: 1\n"
+    ),
+    "k8s/crds/kustomization.yaml": "resources:\n- https://github.com/nginx/nginx-gateway-fabric/config/crd/gateway-api/standard?ref=v2.7.2\n",
+}
 
-ENV = """\
-# renovate: datasource=docker depName=ghcr.io/goauthentik/server
-AUTHENTIK_IMAGE=ghcr.io/goauthentik/server
-AUTHENTIK_VERSION=2026.5.6
-AUTHENTIK_DIGEST=sha256:ed120caf710ccf82ef0026f0bc74e51615bc95ebff228a7a2d6fc60c441c3868
-"""
+BUMPS = [
+    ("Dockerfile", "alpine:3.20@sha256:beefed0000000000000000000000000000000000000000000000000000000001", "alpine:3.21@sha256:beefed0000000000000000000000000000000000000000000000000000000002"),
+    ("compose.yaml", "postgres:16.4", "postgres:16.6"),
+    (".github/workflows/ci.yml", "08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0", "34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1"),
+    ("package.json", '"1.2.0"', '"1.3.0"'),
+    ("requirements.txt", "2.32.3", "2.32.4"),
+    ("go.mod", "v0.20.0", "v0.21.0"),
+    ("tools.env", "v5.4.3", "v5.5.0"),
+    ("k8s/release.yaml", "v1.21.2", "v1.22.0"),
+    ("k8s/crds/kustomization.yaml", "ref=v2.7.2", "ref=v2.9.2"),
+]
 
 
 def check(name, ok):
@@ -72,70 +62,85 @@ def check(name, ok):
     return ok
 
 
-def unit(root):
-    (root / "repos.yaml").write_text(REPOS)
-    catalog = Catalog(root)
-    after = (
-        RELEASE.replace("version: 5.3.0", "version: 5.4.0")
-        .replace("3.24@sha256:f59a", "3.25@sha256:dea0")
-        .replace("ref=v2.7.2", "ref=v2.9.2")
-    )
-    explained, changed = explain(RELEASE, after, references("r.yaml", RELEASE, catalog), references("r.yaml", after, catalog))
-    kinds = sorted(k[0] for k in changed)
-    results = [
-        check("release changes explained", explained),
-        check("release finds chart, image and source", kinds == ["chart", "image", "source"]),
+def dep(manager="docker", file="f", **raw):
+    return u.Dep(manager, file, {"depName": "a", "datasource": "docker", **raw})
+
+
+def unit():
+    s = u.substituted
+    return [
+        check("a version swap is explained", s("image: a:1.0\n", "image: a:1.1\n", {("a:1.0", "a:1.1"): 1})),
+        check("an extra change is not explained", not s("image: a:1.0\nx: 1\n", "image: a:1.1\nx: 2\n", {("a:1.0", "a:1.1"): 1})),
+        check("a short version can't flip other text", not s("tag: 1\nreplicas: 1\n", "tag: 2\nreplicas: 2\n", {("1", "2"): 1})),
+        check("each listed occurrence may swap", s("a: 1\nb: 1\n", "a: 2\nb: 2\n", {("1", "2"): 2})),
+        check("a swap that never happens is not explained", not s("a: 1\n", "a: 1\nb\n", {("1", "2"): 1})),
+        check("a multi-line match is swapped whole", s("# r\nV=1\nW=1\n", "# r\nV=2\nW=1\n", {("# r\nV=1", "# r\nV=2"): 1})),
         check(
-            "chart resolves to its OCI repository",
-            any(r.info.get("source") == ("oci://ghcr.io/bjw-s-labs/helm", "oci") for r in changed.values()),
+            "an added digest without a match string is not explained",
+            u.budget([(dep(currentValue="1"), dep(currentValue="1", currentDigest="sha256:x"))]) is None,
         ),
+        check("a changed YAML anchor used elsewhere is caught", u.anchor_moved("a.yaml", "a: &v 1\nb: *v\n", "a: &v 2\nb: *v\n")),
+        check(
+            "kustomize overlay brings its base",
+            sorted(source_files(
+                {"o/kustomization.yaml": "resources:\n- ../b\n", "b/kustomization.yaml": "resources:\n- d.yaml\n", "b/d.yaml": "x", "docs/a.md": "y"},
+                "o", False,
+            )) == ["b/d.yaml", "b/kustomization.yaml", "o/kustomization.yaml"],
+        ),
+        check(
+            "a GitHub path is found on the dependency's line",
+            d.source_path("acme/app", "v2", "- https://github.com/acme/app/config/crd?ref=v2\n") == {"path": "config/crd", "file": False, "build": False},
+        ),
+        check("a release with no path reviews build files", d.source_path("acme/app", "v2", "X_VERSION=v2\n")["build"]),
     ]
-    swapped = RELEASE.replace("repository: alpine", "repository: example/alpine")
-    results.append(
-        check("changed image name is not explained", not explain(RELEASE, swapped, references("r.yaml", RELEASE, catalog), references("r.yaml", swapped, catalog))[0])
-    )
-    extra = after + "  extra: line\n"
-    results.append(
-        check("extra line is not explained", not explain(RELEASE, extra, references("r.yaml", RELEASE, catalog), references("r.yaml", extra, catalog))[0])
-    )
-    env = ENV.replace("2026.5.6", "2026.5.7").replace("ed120caf", "0000caf0")
-    explained, changed = explain(ENV, env, references("v.env", ENV, catalog), references("v.env", env, catalog))
-    results.append(check("annotated env pair explained as one image", explained and len(changed) == 1))
-    flow = 'resources: ["https://raw.githubusercontent.com/acme/op/v1/rbac.yaml", "https://raw.githubusercontent.com/acme/op/v1/deploy%20files/app.yaml"]\n'
-    flow2 = flow.replace("/v1/", "/v2/")
-    explained, changed = explain(flow, flow2, references("k.yaml", flow, catalog), references("k.yaml", flow2, catalog))
-    paths = sorted(r.info["path"] for r in changed.values())
-    results.append(check("every reference on one line is kept", explained and paths == ["deploy files/app.yaml", "rbac.yaml"]))
-    grouped = "# renovate: datasource=docker depName=alpine\nALPINE_VERSION=3.20\nPYTHON_VERSION=3.12\n"
-    bumped = grouped.replace("3.12", "3.13")
-    results.append(check("annotation stops at the next variable group", not explain(grouped, bumped, references("v.env", grouped, catalog), references("v.env", bumped, catalog))[0]))
-    oci = "apiVersion: source.toolkit.fluxcd.io/v1\nkind: OCIRepository\nmetadata:\n  name: x\nspec:\n  url: oci://ghcr.io/acme/manifests\n  ref:\n    tag: v1\n  layerSelector:\n    mediaType: application/vnd.acme.tar\n"
-    oci2 = oci.replace("tag: v1", "tag: v2")
-    _, changed = explain(oci, oci2, references("o.yaml", oci, catalog), references("o.yaml", oci2, catalog))
-    results.append(check("OCIRepository keeps its layer selector", [r.info.get("layer") for r in changed.values()] == ["application/vnd.acme.tar"]))
-    args = 'args: ["https://raw.githubusercontent.com/acme/app/v1/config.yaml", "--plugin=https://plugins.example/v1/plugin.so"]\n'
-    args2 = args.replace("/v1/", "/v2/")
-    results.append(check("a version change outside the reference is not explained", not explain(args, args2, references("a.yaml", args, catalog), references("a.yaml", args2, catalog))[0]))
-    two = oci + "---\n" + oci.replace("name: x", "name: y").replace("application/vnd.acme.tar", "application/vnd.other.tar")
-    two2 = two.replace("tag: v1", "tag: v2")
-    _, changed = explain(two, two2, references("o.yaml", two, catalog), references("o.yaml", two2, catalog))
-    results.append(check("two OCIRepository layers stay two reviews", len(changed) == 2))
-    files = {"overlays/prod/kustomization.yaml": "resources:\n- ../../base\n", "base/kustomization.yaml": "resources:\n- deployment.yaml\n", "base/deployment.yaml": "x", "docs/a.md": "y"}
-    results.append(check("kustomize overlay brings its base", sorted(source_files(files, "overlays/prod", False)) == ["base/deployment.yaml", "base/kustomization.yaml", "overlays/prod/kustomization.yaml"]))
-    alias = "a:\n  image:\n    repository: acme/front\n    tag: &release v1\nb:\n  image:\n    repository: acme/worker\n    tag: *release\n"
-    alias2 = alias.replace("&release v1", "&release v2")
-    results.append(check("a changed YAML anchor that is used elsewhere is not explained", not explain(alias, alias2, references("y.yaml", alias, catalog), references("y.yaml", alias2, catalog))[0]))
-    slash = "resources:\n- https://github.com/acme/app/config?ref=v1/production\n"
-    slash2 = slash.replace("v1/", "v2/")
-    results.append(check("a GitHub ref with a slash is not explained", not explain(slash, slash2, references("k.yaml", slash, catalog), references("k.yaml", slash2, catalog))[0]))
-    local = "apiVersion: helm.toolkit.fluxcd.io/v2\nkind: HelmRelease\nspec:\n  chart:\n    spec:\n      chart: ./charts/app\n      sourceRef:\n        kind: GitRepository\n        name: flux-system\n  values:\n    image:\n      repository: ghcr.io/acme/app\n      tag: 1.0.0\n"
-    local2 = local.replace("tag: 1.0.0", "tag: 1.1.0")
-    explained, changed = explain(local, local2, references("h.yaml", local, catalog), references("h.yaml", local2, catalog))
-    results.append(check("HelmRelease with a local chart and no version", explained and [k[0] for k in changed] == ["image"]))
-    files["overlays/prod/kustomization.yaml"] += "transformers:\n- ../../shared/transform.yaml\n"
-    files["shared/transform.yaml"] = "kind: ImageTagTransformer\n"
-    results.append(check("kustomize transformers are followed", "shared/transform.yaml" in source_files(files, "overlays/prod", False)))
-    return results
+
+
+def write(root, files):
+    for path, text in files.items():
+        Path(root, path).parent.mkdir(parents=True, exist_ok=True)
+        Path(root, path).write_text(text)
+    subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+    subprocess.run(["git", "add", "-A"], cwd=root, check=True)
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "x"], cwd=root, check=True)
+
+
+def renovate():
+    with tempfile.TemporaryDirectory() as tmp:
+        head = dict(BASE)
+        for path, old, new in BUMPS:
+            head[path] = head[path].replace(old, new)
+        tampered = dict(head, Dockerfile=head["Dockerfile"].replace("curl", "curl wget"))
+        trees = {}
+        for tag, files in (("base", BASE), ("head", head), ("tampered", tampered)):
+            trees[tag] = Path(tmp, tag)
+            write(trees[tag], files)
+        config, name = u.repo_config(trees["base"], tmp)
+        found = {tag: u.extract(trees[tag], config, tmp, tag) for tag in trees}
+
+        def read(tag):
+            return lambda path, side: Path(trees[tag if side == "head" else "base"], path).read_text()
+
+        changed = [p for p, _, _ in BUMPS]
+        regen = u.artifact_managers()
+        result = u.analyze(found["base"], found["head"], changed, read("head"), regen, {name})
+        items = [d.dep_item(x, y, read("head")) for x, y in result.updates]
+        kinds = sorted({(i.kind, i.name) for i in items})
+        print(f"     found: {kinds}")
+        print(f"     not explained: {result.unexplained}")
+        want = {
+            ("image", "alpine"), ("image", "postgres"), ("action", "actions/checkout"), ("npm", "left-pad"),
+            ("pypi", "requests"), ("go", "golang.org/x/text"), ("source", "kubernetes-sigs/kustomize"),
+            ("chart", "cert-manager from https://charts.jetstack.io"), ("source", "nginx/nginx-gateway-fabric"),
+        }
+        crd = next((i for i in items if i.name == "nginx/nginx-gateway-fabric"), None)
+        bad = u.analyze(found["base"], found["tampered"], changed, read("tampered"), regen, {name})
+        return [
+            check("Renovate's extraction explains every update in the fixture", not result.unexplained),
+            check("each ecosystem maps to its review", want <= set(kinds)),
+            check("a kustomize remote keeps its path", bool(crd) and crd.src.get("path") == "config/crd/gateway-api/standard"),
+            check("a tampered Dockerfile is not explained", list(bad.unexplained) == ["Dockerfile"]),
+            check("artifact managers are listed", {"npm", "flux", "gomod"} <= regen),
+        ]
 
 
 def live():
@@ -152,6 +157,8 @@ def live():
         ps, _ = d.pieces(build_files(d.action_files(src, ro)), build_files(d.action_files(src, rn)), "image")
         print(f"     build files changed: {[p.path for p in ps][:10]}")
         results.append(check("build files diff", len(ps) > 0))
+    art = reg.inspect("ghcr.io/bjw-s-labs/helm/app-template", "5.4.0")["artifact"]
+    results.append(check("an OCI Helm chart pulled as an image is unpacked", bool(art) and "Chart.yaml" in art))
     for source, chart, a, b in [
         (("oci://ghcr.io/bjw-s-labs/helm", "oci"), "app-template", "5.3.0", "5.4.0"),
         (("https://charts.jetstack.io", "default"), "cert-manager", "v1.21.2", "v1.22.0"),
@@ -167,14 +174,22 @@ def live():
     nested = sorted({p.split("/")[2] for p in fb if p.startswith("github.com/")})
     print(f"     gateway api crds: {len(fa)} -> {len(fb)} files, remote repositories followed: {nested}")
     results.append(check("github path at two tags, with the remote resources it loads", len(fb) > 1 and bool(nested)))
+    for kind, fetch, name, a, b, probe in [
+        ("npm", npm_package, "left-pad", "1.2.0", "1.3.0", "package.json"),
+        ("pypi", pypi_package, "requests", "2.32.3", "2.32.4", "setup.py"),
+        ("go", go_module, "golang.org/x/text", "v0.20.0", "v0.21.0", "go.mod"),
+    ]:
+        fa, fb = fetch(name, a), fetch(name, b)
+        ps, _ = d.pieces(fa, fb, kind)
+        print(f"     {name}: {len(fb)} files, {len(ps)} changed")
+        results.append(check(f"{kind} {name} {a} -> {b}, checked against its registry digest", probe in fb and len(ps) > 0))
     return results
 
 
 if __name__ == "__main__":
-    import tempfile
-
-    with tempfile.TemporaryDirectory() as tmp:
-        results = unit(Path(tmp))
+    results = unit()
+    if "--renovate" in sys.argv:
+        results += renovate()
     if "--live" in sys.argv:
         results += live()
     sys.exit(0 if all(results) else 1)
