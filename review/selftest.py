@@ -277,28 +277,9 @@ def live():
     results.append(check("Wolfi's index passes its signature check against the pinned key", len(index) > 1000 and len(versions) >= 2))
     if len(versions) >= 2:
         item = d.Item("apk", "jq", versions[-2], versions[-1], src={"repo": "https://packages.wolfi.dev/os", "arch": {"x86_64": index[("jq", versions[-1])].get("C")}})
-        print(f"     jq entry: {index[('jq', versions[-1])]}")
-        try:
-            a, b = d.wolfi_files(item, item.old), d.wolfi_files(item, item.new)
-        except Exception as e:
-            print(f"     recipe fetch failed: {getattr(e, 'url', '')} {e}")
-            for v in versions[-3:]:
-                c = index[("jq", v)].get("c")
-                for path in (f"commits/{c}", f"contents/jq.yaml?ref={c}"):
-                    try:
-                        r = d.gh(f"repos/wolfi-dev/os/{path}")
-                        print(f"     {v} {path}: ok {str(r)[:120]}")
-                    except Exception as x:
-                        print(f"     {v} {path}: {x}")
-            for path in ("contents/jq.yaml", "commits?path=jq.yaml&per_page=5"):
-                try:
-                    r = d.gh(f"repos/wolfi-dev/os/{path}")
-                    print(f"     main {path}: {[c.get('sha') for c in r] if isinstance(r, list) else str(r)[:150]}")
-                except Exception as x:
-                    print(f"     main {path}: {x}")
-            raise
-        print(f"     jq recipes at {a and a['commit'][:12]} and {b['commit'][:12]}, upstream {b['upstream']}")
-        results.append(check("a Wolfi package's recipe is fetched at the commit its index names", "package:" in b["recipe"] and bool(a)))
+        a, b = d.wolfi_files(item, item.old), d.wolfi_files(item, item.new)
+        print(f"     jq recipe {len(b['recipe'])} chars, upstream {b['upstream']}")
+        results.append(check("a Wolfi package carries a signed recipe for both versions", "package:" in b["recipe"] and bool(a)))
     return results
 
 

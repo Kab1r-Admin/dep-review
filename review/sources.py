@@ -450,3 +450,37 @@ def apko_lock(text):
         out[(p["architecture"], p["name"])] = {"version": p["version"], "repo": repo, "checksum": p.get("checksum")}
     return out
 
+
+def leading_members(buf, count):
+    out = []
+    while len(out) < count and buf:
+        z = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        data = z.decompress(buf)
+        if not z.eof:
+            return None
+        used = len(buf) - len(z.unused_data)
+        out.append((buf[:used], data))
+        buf = z.unused_data
+    return out if len(out) == count else None
+
+
+def apk_control(url, checksum, limit=64 << 20):
+    buf, members = b"", None
+    with urllib.request.urlopen(urllib.request.Request(url, headers=AGENT), timeout=300) as r:
+        while members is None:
+            chunk = r.read(1 << 20)
+            if not chunk or len(buf) > limit:
+                break
+            buf += chunk
+            members = leading_members(buf, 2)
+    if members is None:
+        raise Mismatch(f"{url} isn't a complete APK package")
+    control_raw, control = members[1] if tar_entry(members[0][1])[0].startswith(".SIGN.") else members[0]
+    if base64.b64encode(hashlib.sha1(control_raw).digest()).decode() != (checksum or "").removeprefix("Q1"):
+        raise Mismatch(f"{url} doesn't match the checksum in the signed index")
+    files = {}
+    with tarfile.open(fileobj=io.BytesIO(control), mode="r:") as tar:
+        for m in tar.getmembers():
+            if m.isfile():
+                files[m.name.removeprefix("./")] = tar.extractfile(m).read().decode("utf-8", "replace")
+    return files
