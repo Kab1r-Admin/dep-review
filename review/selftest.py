@@ -173,6 +173,26 @@ def lock_changes():
     return out
 
 
+def tag_prefix():
+    import urllib.error
+    real, asked = d.gh, []
+    def fake(path, **kw):
+        asked.append(path.rsplit("/", 1)[-1])
+        if path.endswith("/1.8.1"):
+            raise urllib.error.HTTPError(path, 404, "Not Found", None, None)
+        raise urllib.error.HTTPError(path, 418, "stop", None, None)
+    d.gh = fake
+    try:
+        d.repo_files.cache_clear()
+        d.repo_files("acme/app", "1.8.1")
+    except urllib.error.HTTPError:
+        pass
+    finally:
+        d.gh = real
+        d.repo_files.cache_clear()
+    return [check("a release Renovate records without its v prefix is fetched by its v tag", asked == ["1.8.1", "v1.8.1"])]
+
+
 def oci_layers():
     import io, tarfile, sources
     def layer(text):
@@ -320,6 +340,7 @@ def renovate():
 
 def live():
     reg, results = Registry(), []
+    results.append(check("a GitHub release recorded without its v prefix is fetched", bool(d.repo_files("fluxcd/source-controller", "1.8.1"))))
     old = reg.inspect("alpine", "3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf")
     results.append(check("docker hub image resolves by digest", old["digest"].startswith("sha256:")))
     results.append(check("every platform of a multi-platform image is read", len(old["platforms"]) > 1))
@@ -371,7 +392,7 @@ def live():
 
 
 if __name__ == "__main__":
-    results = unit() + apk_signature() + apk_controls() + oci_layers()
+    results = unit() + apk_signature() + apk_controls() + oci_layers() + tag_prefix()
     if "--renovate" in sys.argv:
         results += renovate()
     if "--live" in sys.argv:

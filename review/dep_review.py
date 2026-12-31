@@ -257,7 +257,13 @@ def crate_files(name, version):
 
 @functools.lru_cache(maxsize=8)
 def repo_files(repo, ref):
-    return untar(gh(f"repos/{repo}/tarball/{ref}", accept="application/vnd.github.raw"), nested=False)
+    try:
+        blob = gh(f"repos/{repo}/tarball/{ref}", accept="application/vnd.github.raw")
+    except urllib.error.HTTPError as e:
+        if e.code != 404 or ref.startswith("v") or re.fullmatch(r"[0-9a-f]{40}", ref):
+            raise
+        blob = gh(f"repos/{repo}/tarball/v{ref}", accept="application/vnd.github.raw")
+    return untar(blob, nested=False)
 
 
 def action_files(repo, sha):
