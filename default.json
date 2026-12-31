@@ -5,7 +5,7 @@
   "packageRules": [
     {
       "description": "Wait a week before a new release is proposed, so a compromised release is likely found and yanked first",
-      "matchDatasources": ["crate", "github-tags", "github-releases", "github-digest", "docker", "helm", "npm"],
+      "matchDatasources": ["crate", "github-tags", "github-releases", "github-digest", "git-tags", "git-refs", "docker", "helm", "npm", "pypi", "go"],
       "minimumReleaseAge": "7 days"
     },
     {

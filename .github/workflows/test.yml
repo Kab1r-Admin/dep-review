@@ -1,0 +1,24 @@
+name: test
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  selftest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet --require-hashes --only-binary :all: -r review/requirements.txt
+          review/renovate/install.sh "$RUNNER_TEMP/node"
+      - run: '"$RUNNER_TEMP/venv/bin/python" review/selftest.py --renovate --live'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          DEP_REVIEW_NODE: ${{ runner.temp }}/node/bin/node

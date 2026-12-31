@@ -1,1 +1,2 @@
 anthropic==2.20.0
+pyyaml==6.0.3
