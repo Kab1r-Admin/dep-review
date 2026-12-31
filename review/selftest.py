@@ -344,10 +344,63 @@ def live():
     return results
 
 
+GO_BASE = {
+    "go.mod": "module example.test/rerun\n\ngo 1.24\n\nrequire golang.org/x/text v0.21.0\n",
+    "go.sum": "golang.org/x/text v0.21.0 h1:zyQAAkrwaneQ066sspRyJaG9VNi/YJ1NfzcGB3hZ/qo=\n"
+    "golang.org/x/text v0.21.0/go.mod h1:4IBbMaMmOPCJ8SecivzSH54+73PCFmPWxNTLm+vZkEQ=\n",
+    "main.go": 'package main\n\nimport "golang.org/x/text/language"\n\nfunc main() { _ = language.English }\n',
+    "renovate.json": '{"extends": []}\n',
+}
+GO_HEAD = GO_BASE | {
+    "go.mod": GO_BASE["go.mod"].replace("v0.21.0", "v0.22.0"),
+    "go.sum": GO_BASE["go.sum"] + "golang.org/x/text v0.22.0 h1:bofq7m3/HAFvbF51jz3Q9wLg3jkvSPuiZu/pD1XwgtM=\n"
+    "golang.org/x/text v0.22.0/go.mod h1:YRoo4H8PVmsu+E3Ou7cqLVH8oXWIHVoX0jqUWALQhfY=\n",
+}
+
+
+def rerun_unit():
+    item = lambda: d.Item("lockfile", "go.sum", "a", "b", src={"for": ["go.mod"], "old": {"go.sum": ""}, "new": {"go.sum": ""}})
+    passed, missed, blank, twin = item(), item(), item(), item()
+    twin.src["twins"] = ["sub/go.sum"]
+    d.apply_rerun([passed], {"ran": True, "files": {"go.sum": "match"}})
+    misses = d.apply_rerun([missed], {"ran": True, "files": {"go.sum": "differs"}})
+    d.apply_rerun([blank], {"ran": True, "files": {}, "errors": [{"file": "go.sum", "error": "\n"}]})
+    d.apply_rerun([twin], {"ran": True, "files": {"go.sum": "match", "sub/go.sum": "differs"}})
+    return [
+        check("a lockfile Renovate's tooling reproduces exactly passes", passed.outcome == "pass"),
+        check("a lockfile it doesn't reproduce goes to the model review", missed.outcome == "pending" and len(misses) == 1),
+        check("a rerun error with no message still leaves the file to the model", blank.outcome == "pending"),
+        check("a file with the same change elsewhere passes only if both are reproduced", twin.outcome == "pending"),
+        check("no rerun leaves a lockfile as it was", not d.apply_rerun([item()], {"ran": False, "files": {}})),
+    ]
+
+
+def rerun_docker():
+    import rerun
+    from unittest import mock
+    results = []
+    for name, head, want in (
+        ("Renovate's own gomod update reproduces go.mod and go.sum exactly", GO_HEAD, "match"),
+        ("a go.sum with a line Renovate wouldn't write isn't reproduced", GO_HEAD | {"go.sum": GO_HEAD["go.sum"] + "example.test/x v1.0.0 h1:AAAA=\n"}, "differs"),
+    ):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            for tag, files in (("base", GO_BASE), ("head", head)):
+                write(Path(tmp, tag), files)
+            with mock.patch.dict(os.environ, {"DEP_REVIEW_BASE": f"{tmp}/base", "DEP_REVIEW_HEAD": f"{tmp}/head"}), \
+                    mock.patch.object(sys, "argv", [sys.argv[0], f"{tmp}/work"]):
+                rerun.main()
+            got = json.loads(Path(tmp, "work/rerun.json").read_text())
+            results.append(check(name, got["files"].get("go.sum") == want and got["files"].get("go.mod") == "match"))
+    return results
+
+
 if __name__ == "__main__":
-    results = unit() + apk_signature() + apk_controls()
-    if "--renovate" in sys.argv:
+    flags = set(sys.argv[1:])
+    results = unit() + apk_signature() + apk_controls() + rerun_unit()
+    if "--rerun" in flags:
+        results += rerun_docker()
+    if "--renovate" in flags:
         results += renovate()
-    if "--live" in sys.argv:
+    if "--live" in flags:
         results += live()
     sys.exit(0 if all(results) else 1)

@@ -26,9 +26,51 @@ env:
   CARGO_VET_VERSION: 0.10.5
 
 jobs:
-  review:
+  rerun:
     if: >-
       github.event_name == 'pull_request'
+      && github.event.pull_request.user.login == inputs.renovate-login
+      && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    concurrency:
+      group: dep-review-rerun-${{ github.repository }}-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: head
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: base
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: Kab1r-Admin/dep-review
+          ref: main
+          path: .dep-review
+          persist-credentials: false
+      - run: python3 .dep-review/review/rerun.py "$RUNNER_TEMP/rerun"
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          DEP_REVIEW_BASE: ${{ github.workspace }}/base
+          DEP_REVIEW_HEAD: ${{ github.workspace }}/head
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: dep-review-rerun
+          path: ${{ runner.temp }}/rerun/rerun.json
+          retention-days: 1
+
+  review:
+    needs: rerun
+    if: >-
+      !cancelled()
+      && github.event_name == 'pull_request'
       && github.event.pull_request.user.login == inputs.renovate-login
       && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
@@ -58,6 +100,11 @@ jobs:
           ref: main
           path: .dep-review
           persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        continue-on-error: true
+        with:
+          name: dep-review-rerun
+          path: ${{ runner.temp }}/rerun-result
       - id: vet-cache
         if: hashFiles('head/supply-chain/config.toml') != ''
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
@@ -76,6 +123,7 @@ jobs:
           DEP_REVIEW_BASE: ${{ github.workspace }}/base
           DEP_REVIEW_HEAD: ${{ github.workspace }}/head
           DEP_REVIEW_NODE: ${{ runner.temp }}/node/bin/node
+          DEP_REVIEW_RERUN: ${{ runner.temp }}/rerun-result/rerun.json
           RUSTUP_TOOLCHAIN: stable
           DEP_REVIEW_BUDGET_USD: ${{ inputs.budget-usd }}
           DEP_REVIEW_MODE: report
