@@ -282,6 +282,20 @@ def live():
             a, b = d.wolfi_files(item, item.old), d.wolfi_files(item, item.new)
         except Exception as e:
             print(f"     recipe fetch failed: {getattr(e, 'url', '')} {e}")
+            for v in versions[-3:]:
+                c = index[("jq", v)].get("c")
+                for path in (f"commits/{c}", f"contents/jq.yaml?ref={c}"):
+                    try:
+                        r = d.gh(f"repos/wolfi-dev/os/{path}")
+                        print(f"     {v} {path}: ok {str(r)[:120]}")
+                    except Exception as x:
+                        print(f"     {v} {path}: {x}")
+            for path in ("contents/jq.yaml", "commits?path=jq.yaml&per_page=5"):
+                try:
+                    r = d.gh(f"repos/wolfi-dev/os/{path}")
+                    print(f"     main {path}: {[c.get('sha') for c in r] if isinstance(r, list) else str(r)[:150]}")
+                except Exception as x:
+                    print(f"     main {path}: {x}")
             raise
         print(f"     jq recipes at {a and a['commit'][:12]} and {b['commit'][:12]}, upstream {b['upstream']}")
         results.append(check("a Wolfi package's recipe is fetched at the commit its index names", "package:" in b["recipe"] and bool(a)))
