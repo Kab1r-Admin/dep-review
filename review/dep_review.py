@@ -772,6 +772,40 @@ def review_image(item, registry, reviewer):
     item.note = " ".join(notes)
 
 
+def rerun_result():
+    path = os.environ.get("DEP_REVIEW_RERUN")
+    try:
+        return json.loads(Path(path).read_text()) if path else None
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def apply_rerun(items, rerun):
+    if rerun is None:
+        return []
+    misses = []
+    for item in items:
+        if item.kind not in ("generated", "lockfile") or item.outcome != "pending":
+            continue
+        paths = list(item.src["new"])
+        got = {p: rerun["files"].get(p) for p in paths}
+        if all(v == "match" for v in got.values()):
+            item.outcome = "pass"
+            item.note = "Renovate's own update, rerun on the base branch without access to secrets, reproduced this file exactly."
+            continue
+        why = next((rerun["skipped"][p] for p in [*paths, *item.src.get("for", [])] if p in rerun.get("skipped", {})), None)
+        error = next((e["error"] for e in rerun.get("errors", []) if e.get("file") in paths), None)
+        reason = (
+            f"not rerun, because {why}" if why
+            else f"the rerun failed: {error.strip().splitlines()[-1][:160]}" if error
+            else "the rerun produced a different file" if any(v == "differs" for v in got.values())
+            else "the rerun didn't produce it"
+        )
+        item.note = f"Not reproduced exactly ({reason}). {item.note}".strip()
+        misses.append(f"`{item.name}`: {reason}")
+    return misses
+
+
 def main():
     event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
     pr = event["pull_request"]
@@ -781,6 +815,7 @@ def main():
     scratch = tempfile.mkdtemp(prefix="dep-review-", dir=os.environ.get("RUNNER_TEMP"))
 
     items, unhandled = collect(repo, base, head, pr_files(repo, number), trees, scratch)
+    misses = apply_rerun(items, rerun_result())
     reviewer, registry = Reviewer(), Registry()
 
     def run(item):
@@ -858,6 +893,9 @@ def main():
         )
         lines += [f"| | | | | `{cell(c['file'])}`: {cell(c['concern'])} |" for c in i.concerns]
     lines += [f"| {status('human')} | file `{p}` | | | {cell(why)} |" for p, why in unhandled.items()]
+    if misses:
+        lines += ["", "Rewritten files Renovate's tooling didn't reproduce exactly, so they were reviewed by the model:", ""]
+        lines += [f"- {m}" for m in misses]
     lines += ["", f"Model spend: ${reviewer.spent:.4f}. Mode: {os.environ.get('DEP_REVIEW_MODE', 'report')}."]
     summary = "\n".join(lines)
     print(summary)

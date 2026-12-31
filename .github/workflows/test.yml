@@ -9,7 +9,7 @@ permissions:
 jobs:
   selftest:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -18,7 +18,7 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/venv"
           "$RUNNER_TEMP/venv/bin/pip" install --quiet --require-hashes --only-binary :all: -r review/requirements.txt
           review/renovate/install.sh "$RUNNER_TEMP/node"
-      - run: '"$RUNNER_TEMP/venv/bin/python" review/selftest.py --renovate --live'
+      - run: '"$RUNNER_TEMP/venv/bin/python" review/selftest.py --renovate --live --rerun'
         env:
           GITHUB_TOKEN: ${{ github.token }}
           DEP_REVIEW_NODE: ${{ runner.temp }}/node/bin/node
