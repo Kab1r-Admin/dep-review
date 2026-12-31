@@ -55,7 +55,6 @@ jobs:
           ref: main
           path: .dep-review
           persist-credentials: false
-      - run: .dep-review/review/renovate/install.sh "$RUNNER_TEMP/node"
       - run: python3 .dep-review/review/rerun.py "$RUNNER_TEMP/rerun"
         env:
           GITHUB_TOKEN: ${{ github.token }}

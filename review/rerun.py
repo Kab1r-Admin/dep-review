@@ -29,6 +29,9 @@ def main():
     files = [p for p in changed(base, head) if FILES.search(p)]
     config, name = repo_config(base, work)
     if files and config and name != "package.json":
+        tool = Path(__file__).parent / "renovate"
+        if not (tool / "node_modules/renovate/package.json").exists():
+            subprocess.run([str(tool / "install.sh"), str(work / "node")], check=True, capture_output=True, timeout=600)
         shutil.copytree(base, work / "base", symlinks=True)
         shutil.copytree(head, work / "head", symlinks=True)
         subprocess.run(["chmod", "-R", "a+rwX", str(work)], check=True)
