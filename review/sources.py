@@ -6,7 +6,12 @@ import re
 import tarfile
 import threading
 import base64
+import os
+import subprocess
+import tempfile
 import zipfile
+import zlib
+from pathlib import Path
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -370,3 +375,115 @@ def go_module(module, version):
         raise Mismatch(f"{module} {version} from the Go module proxy doesn't match the Go checksum database")
     return unzip(blob, strip=f"{module}@{version}/")
 
+
+APK_KEYS = {"https://packages.wolfi.dev/os": Path(__file__).with_name("wolfi-signing.rsa.pub")}
+APK_SOURCES = {"https://packages.wolfi.dev/os": "wolfi-dev/os"}
+APK_LOCK = threading.Lock()
+APK_CACHE = {}
+
+
+def gzip_members(blob):
+    out = []
+    while blob:
+        z = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        data = z.decompress(blob)
+        used = len(blob) - len(z.unused_data)
+        out.append((blob[:used], data))
+        blob = z.unused_data
+    return out
+
+
+def tar_entry(data):
+    return data[:100].rstrip(b"\0").decode(), data[512:512 + int(data[124:136].strip(b"\0 ") or b"0", 8)]
+
+
+def verify_rsa(key, signature, data, digest):
+    with tempfile.TemporaryDirectory() as tmp:
+        Path(tmp, "sig").write_bytes(signature)
+        Path(tmp, "data").write_bytes(data)
+        run = subprocess.run(
+            ["openssl", "dgst", f"-{digest}", "-verify", str(key), "-signature", f"{tmp}/sig", f"{tmp}/data"],
+            capture_output=True, text=True, env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")},
+        )
+    return run.returncode == 0
+
+
+def apk_index(repo, arch):
+    repo = repo.rstrip("/")
+    with APK_LOCK:
+        if (repo, arch) in APK_CACHE:
+            return APK_CACHE[(repo, arch)]
+    if repo not in APK_KEYS:
+        raise NotCovered(f"no signing key is pinned for the package repository {repo}")
+    blob, _ = fetch(f"{repo}/{arch}/APKINDEX.tar.gz", timeout=300)
+    members = gzip_members(blob)
+    name, signature = tar_entry(members[0][1])
+    m = re.fullmatch(r"\.SIGN\.RSA256\.(.+)", name)
+    key = APK_KEYS[repo]
+    if not m or m[1] != key.name:
+        raise Mismatch(f"{repo}/{arch}/APKINDEX.tar.gz isn't signed with the pinned key ({name or 'no signature'})")
+    if not verify_rsa(key, signature, b"".join(raw for raw, _ in members[1:]), "sha256"):
+        raise Mismatch(f"{repo}/{arch}/APKINDEX.tar.gz fails its signature check")
+    index = tarfile.open(fileobj=io.BytesIO(b"".join(data for _, data in members[1:]))).extractfile("APKINDEX").read().decode()
+    entries = {}
+    for block in index.split("\n\n"):
+        fields = dict(line.split(":", 1) for line in block.splitlines() if len(line) > 2 and line[1] == ":")
+        if "P" in fields and "V" in fields:
+            entries[(fields["P"], fields["V"])] = fields
+    with APK_LOCK:
+        APK_CACHE[(repo, arch)] = entries
+    return entries
+
+
+def apko_lock(text):
+    try:
+        doc = json.loads(text)
+        packages = doc["contents"]["packages"]
+    except (json.JSONDecodeError, KeyError, TypeError):
+        return None
+    fields = ("url", "architecture", "name", "version")
+    if not isinstance(packages, list) or not all(
+        isinstance(p, dict) and all(isinstance(p.get(k), str) for k in fields) and p["url"].endswith(".apk") for p in packages
+    ):
+        return None
+    return {
+        (p["architecture"], p["name"]): {"version": p["version"], "repo": p["url"].rsplit("/", 2)[0], "url": p["url"], "checksum": p.get("checksum")}
+        for p in packages
+    }
+
+
+def leading_members(buf):
+    out, count = [], 1
+    while len(out) < count and buf:
+        z = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        data = z.decompress(buf)
+        if not z.eof:
+            return None
+        used = len(buf) - len(z.unused_data)
+        out.append((buf[:used], data))
+        if len(out) == 1 and tar_entry(data)[0].startswith(".SIGN."):
+            count = 2
+        buf = z.unused_data
+    return out if len(out) == count else None
+
+
+def apk_control(url, checksum, limit=64 << 20):
+    buf, members = b"", None
+    with urllib.request.urlopen(urllib.request.Request(url, headers=AGENT), timeout=300) as r:
+        while members is None:
+            chunk = r.read(1 << 20)
+            if not chunk:
+                raise Mismatch(f"{url} isn't a complete APK package")
+            if len(buf) > limit:
+                raise NotCovered(f"{url} has a control section too large to read")
+            buf += chunk
+            members = leading_members(buf)
+    control_raw, control = members[-1]
+    if base64.b64encode(hashlib.sha1(control_raw).digest()).decode() != (checksum or "").removeprefix("Q1"):
+        raise Mismatch(f"{url} doesn't match the checksum in the signed index")
+    files = {}
+    with tarfile.open(fileobj=io.BytesIO(control), mode="r:") as tar:
+        for m in tar.getmembers():
+            if m.isfile():
+                files[m.name.removeprefix("./")] = tar.extractfile(m).read().decode("utf-8", "replace")
+    return files

@@ -1,6 +1,10 @@
+import base64
+import hashlib
+import json
 import os
 import subprocess
 import sys
+import re
 import tempfile
 from pathlib import Path
 
@@ -11,6 +15,7 @@ import dep_review as d
 import updates as u
 from sources import (
     Registry, build_files, go_module, helm_chart, npm_package, pypi_package, revision_label, source_files, source_label, text_or_binary,
+    apk_index, apko_lock,
 )
 
 CONFIG = """\
@@ -120,9 +125,123 @@ def unit():
                 {"a.png": text_or_binary(b"\0b"), "native.node": text_or_binary(b"\0d")}, "npm",
             )[0]),
         ),
+        check(
+            "a melange recipe's pinned GitHub source is found",
+            d.upstream(
+                "package:\n  name: x\n  version: 1.2.3\nvars:\n  org: acme\npipeline:\n  - uses: git-checkout\n    with:\n"
+                "      repository: https://github.com/${{vars.org}}/x\n      tag: v${{package.version}}\n      expected-commit: abc123\n"
+            ) == ("acme/x", "abc123"),
+        ),
+        check(
+            "an apko lockfile is read by package and architecture",
+            apko_lock(json.dumps({"contents": {"packages": [{"name": "busybox", "version": "1.37.0-r5", "architecture": "x86_64",
+                "url": "https://packages.wolfi.dev/os/x86_64/busybox-1.37.0-r5.apk", "checksum": "Q1x"}]}}))
+            == {("x86_64", "busybox"): {"version": "1.37.0-r5", "repo": "https://packages.wolfi.dev/os",
+                "url": "https://packages.wolfi.dev/os/x86_64/busybox-1.37.0-r5.apk", "checksum": "Q1x"}},
+        ),
+        check(
+            "an apko lockfile entry without its architecture isn't read as a lockfile",
+            apko_lock(json.dumps({"contents": {"packages": [{"name": "busybox", "version": "1", "url": "https://x/os/x86_64/busybox-1.apk"}]}})) is None,
+        ),
+        *lock_changes(),
         check("Python pre and post releases count as pinned", all(d.pinned({"currentValue": f"=={v}"}, "pypi") for v in ("1.2.3rc1", "1.2.3.post1", "1.2.3.dev1", "1!2.0"))),
         check("a release with no path reviews build files", d.source_path("acme/app", "v2", "X_VERSION=v2\n")["build"]),
     ]
+
+
+def lock_changes():
+    def lock(checksum, url="https://packages.wolfi.dev/os/x86_64/jq-1.8-r0.apk"):
+        return json.dumps({"contents": {"keyring": [], "repositories": [], "packages": [
+            {"name": "jq", "version": "1.8-r0", "architecture": "x86_64", "url": url, "checksum": checksum}]}})
+    out = []
+    for name, head in (
+        ("a lockfile that changes a package's checksum but not its version is not covered", lock("Q1b")),
+        ("a lockfile that points a package at another file is not covered", lock("Q1a", "https://packages.wolfi.dev/os/x86_64/evil-1.8-r0.apk")),
+    ):
+        unhandled = {}
+        items = d.apk_lock_items(["lock.json"], lambda path, tag: lock("Q1a") if tag == "base" else head, unhandled)
+        out.append(check(name, not items and "lock.json" in unhandled))
+    return out
+
+
+def apk(signed, files):
+    import gzip, io, tarfile
+    def tar(entries):
+        raw = io.BytesIO()
+        with tarfile.open(fileobj=raw, mode="w") as t:
+            for name, data in entries.items():
+                info = tarfile.TarInfo(name)
+                info.size = len(data)
+                t.addfile(info, io.BytesIO(data))
+        return gzip.compress(raw.getvalue())
+    control = tar({k: v.encode() for k, v in files.items()})
+    sign = tar({".SIGN.RSA256.test.rsa.pub": b"sig"}) if signed else b""
+    return sign + control + tar({"usr/bin/jq": b"\0" * 4096}), "Q1" + base64.b64encode(hashlib.sha1(control).digest()).decode()
+
+
+def apk_controls():
+    import io, urllib.request
+    import sources
+    results, real = [], urllib.request.urlopen
+    for signed in (True, False):
+        blob, checksum = apk(signed, {".PKGINFO": "pkgname = jq\n", ".melange.yaml": "package:\n  name: jq\n"})
+        urllib.request.urlopen = lambda *a, **kw: io.BytesIO(blob)
+        try:
+            got = sources.apk_control("https://example.test/jq.apk", checksum).get(".melange.yaml", "").startswith("package:")
+            try:
+                sources.apk_control("https://example.test/jq.apk", "Q1" + "A" * 27 + "=")
+                wrong = False
+            except sources.Mismatch:
+                wrong = True
+        finally:
+            urllib.request.urlopen = real
+        kind = "signed" if signed else "unsigned"
+        results += [check(f"a {kind} package's recipe is read from its control section", got),
+                    check(f"a {kind} package whose control section doesn't match the index is refused", wrong)]
+    return results
+
+
+def signed_index(tmp, entries, tamper=False, kind="RSA256"):
+    import gzip, io, tarfile
+    key = Path(tmp, "test.rsa")
+    subprocess.run(["openssl", "genrsa", "-out", str(key), "2048"], check=True, capture_output=True)
+    subprocess.run(["openssl", "rsa", "-in", str(key), "-pubout", "-out", f"{key}.pub"], check=True, capture_output=True)
+    raw = io.BytesIO()
+    with tarfile.open(fileobj=raw, mode="w") as tar:
+        data = entries.encode()
+        info = tarfile.TarInfo("APKINDEX")
+        info.size = len(data)
+        tar.addfile(info, io.BytesIO(data))
+    body = gzip.compress(raw.getvalue())
+    Path(tmp, "body").write_bytes(body)
+    sig = subprocess.run(["openssl", "dgst", "-sha256", "-sign", str(key), f"{tmp}/body"], check=True, capture_output=True).stdout
+    header = tarfile.TarInfo(f".SIGN.{kind}.test.rsa.pub")
+    header.size = len(sig)
+    signature = header.tobuf(format=tarfile.USTAR_FORMAT) + sig + b"\0" * (-len(sig) % 512)
+    if tamper:
+        body = gzip.compress(raw.getvalue().replace(b"1.0-r0", b"6.6-r6"))
+    return Path(f"{key}.pub"), gzip.compress(signature) + body
+
+
+def apk_signature():
+    import sources
+    results = []
+    for tamper, kind in ((False, "RSA256"), (True, "RSA256"), (True, "RSA")):
+        with tempfile.TemporaryDirectory() as tmp:
+            pub, blob = signed_index(tmp, "P:jq\nV:1.0-r0\nc:abc\n\n", tamper and kind == "RSA256", kind)
+            sources.APK_KEYS["https://example.test/os"] = pub
+            sources.APK_CACHE.pop(("https://example.test/os", "x86_64"), None)
+            real = sources.fetch
+            sources.fetch = lambda url, **kw: (blob, {})
+            try:
+                ok = ("jq", "1.0-r0") in sources.apk_index("https://example.test/os", "x86_64")
+            except sources.Mismatch:
+                ok = False
+            finally:
+                sources.fetch = real
+            name = "a signed package index is accepted" if not tamper else "a tampered package index fails its signature check" if kind == "RSA256" else "a package index signed with SHA-1 is refused"
+            results.append(check(name, ok != tamper))
+    return results
 
 
 def write(root, files):
@@ -213,11 +332,20 @@ def live():
         ps, _ = d.pieces(fa, fb, kind)
         print(f"     {name}: {len(fb)} files, {len(ps)} changed")
         results.append(check(f"{kind} {name} {a} -> {b}, checked against its registry digest", probe in fb and len(ps) > 0))
+    index = apk_index("https://packages.wolfi.dev/os", "x86_64")
+    versions = sorted((v for (n, v), e in index.items() if n == "jq" and e.get("c")), key=lambda v: [int(x) if x.isdigit() else 0 for x in re.split(r"[.\-r_]+", v)])
+    print(f"     wolfi index: {len(index)} entries, jq versions {versions[-3:]}")
+    results.append(check("Wolfi's index passes its signature check against the pinned key", len(index) > 1000 and len(versions) >= 2))
+    if len(versions) >= 2:
+        item = d.Item("apk", "jq", versions[-2], versions[-1], src={"repo": "https://packages.wolfi.dev/os", "arch": {"x86_64": index[("jq", versions[-1])].get("C")}})
+        a, b = d.wolfi_files(item, item.old), d.wolfi_files(item, item.new)
+        print(f"     jq recipe {len(b['recipe'])} chars, upstream {b['upstream']}")
+        results.append(check("a Wolfi package carries a signed recipe for both versions", "package:" in b["recipe"] and bool(a)))
     return results
 
 
 if __name__ == "__main__":
-    results = unit()
+    results = unit() + apk_signature() + apk_controls()
     if "--renovate" in sys.argv:
         results += renovate()
     if "--live" in sys.argv:
