@@ -20,6 +20,23 @@ def changed(a, b):
     return sorted((left ^ right) | {p for p in left & right if not filecmp.cmp(Path(a, p), Path(b, p), shallow=False)})
 
 
+def docker(work, base, head, config, out):
+    tool = Path(__file__).parent / "renovate"
+    if not (tool / "node_modules/renovate/package.json").exists():
+        subprocess.run([str(tool / "install.sh"), str(work / "node")], check=True, capture_output=True, timeout=600)
+    shutil.copytree(base, work / "base", symlinks=True)
+    shutil.copytree(head, work / "head", symlinks=True)
+    subprocess.run(["chmod", "-R", "a+rwX", str(work)], check=True)
+    run = subprocess.run(
+        ["docker", "run", "--rm", "-v", f"{work}:/work", "-v", f"{tool}:/rerun:ro",
+         "-e", "GITHUB_COM_TOKEN", "-e", f"CONFIG=/work/{config.name}", IMAGE, "bash", "/rerun/rerun.sh"],
+        env={**os.environ, "GITHUB_COM_TOKEN": os.environ.get("GITHUB_TOKEN", "")}, capture_output=True, text=True, timeout=1500,
+    )
+    if out.exists():
+        return json.loads(out.read_text()) | {"ran": True}
+    return {"files": {}, "skipped": {}, "errors": [{"file": None, "error": (run.stderr or run.stdout)[-1000:]}], "ran": True}
+
+
 def main():
     work = Path(sys.argv[1])
     work.mkdir(parents=True, exist_ok=True)
@@ -29,22 +46,10 @@ def main():
     files = [p for p in changed(base, head) if FILES.search(p)]
     config, name = repo_config(base, work)
     if files and config and name != "package.json":
-        tool = Path(__file__).parent / "renovate"
-        if not (tool / "node_modules/renovate/package.json").exists():
-            subprocess.run([str(tool / "install.sh"), str(work / "node")], check=True, capture_output=True, timeout=600)
-        shutil.copytree(base, work / "base", symlinks=True)
-        shutil.copytree(head, work / "head", symlinks=True)
-        subprocess.run(["chmod", "-R", "a+rwX", str(work)], check=True)
-        token = os.environ.get("GITHUB_TOKEN", "")
-        run = subprocess.run(
-            ["docker", "run", "--rm", "-v", f"{work}:/work", "-v", f"{Path(__file__).parent / 'renovate'}:/rerun:ro",
-             "-e", "GITHUB_COM_TOKEN", "-e", f"CONFIG=/work/{config.name}", IMAGE, "bash", "/rerun/rerun.sh"],
-            env={**os.environ, "GITHUB_COM_TOKEN": token}, capture_output=True, text=True, timeout=1500,
-        )
-        if out.exists():
-            result = json.loads(out.read_text()) | {"ran": True}
-        else:
-            result["errors"].append({"file": None, "error": (run.stderr or run.stdout)[-1000:]})
+        try:
+            result = docker(work, base, head, config, out)
+        except (subprocess.SubprocessError, OSError) as e:
+            result["errors"].append({"file": None, "error": f"{type(e).__name__}: {e}"[-1000:]})
     out.write_text(json.dumps(result))
     print(json.dumps(result, indent=1)[:4000])
 

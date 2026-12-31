@@ -681,6 +681,7 @@ def collect(repo, base, head, files, trees, scratch):
                 before, after = read(path, "base"), read(path, "head")
                 if twin := twins.get((before, after)):
                     twin.note = f"{twin.note} Same change in {path}.".strip()
+                    twin.src.setdefault("twins", []).append(path)
                     continue
                 item = Item(kind, path, base[:12], head[:12])
                 if kind == "generated":
@@ -781,23 +782,25 @@ def rerun_result():
 
 
 def apply_rerun(items, rerun):
-    if rerun is None:
+    if not rerun or not rerun.get("ran"):
         return []
     misses = []
     for item in items:
         if item.kind not in ("generated", "lockfile") or item.outcome != "pending":
             continue
-        paths = list(item.src["new"])
+        paths = [*item.src["new"], *item.src.get("twins", [])]
         got = {p: rerun["files"].get(p) for p in paths}
         if all(v == "match" for v in got.values()):
             item.outcome = "pass"
-            item.note = "Renovate's own update, rerun on the base branch without access to secrets, reproduced this file exactly."
+            item.note = "Renovate's own update, rerun from the base branch with only read access to the repository, reproduced this file exactly."
             continue
         why = next((rerun["skipped"][p] for p in [*paths, *item.src.get("for", [])] if p in rerun.get("skipped", {})), None)
-        error = next((e["error"] for e in rerun.get("errors", []) if e.get("file") in paths), None)
+        errors = rerun.get("errors", [])
+        error = next((e["error"] for e in errors if e.get("file") in paths), None) or next((e["error"] for e in errors if e.get("file") is None), None)
+        error = ((error or "").strip().splitlines() or [""])[-1][:160]
         reason = (
             f"not rerun, because {why}" if why
-            else f"the rerun failed: {error.strip().splitlines()[-1][:160]}" if error
+            else f"the rerun failed: {error}" if error
             else "the rerun produced a different file" if any(v == "differs" for v in got.values())
             else "the rerun didn't produce it"
         )

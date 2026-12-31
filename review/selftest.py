@@ -360,17 +360,24 @@ GO_HEAD = GO_BASE | {
 
 def rerun_unit():
     item = lambda: d.Item("lockfile", "go.sum", "a", "b", src={"for": ["go.mod"], "old": {"go.sum": ""}, "new": {"go.sum": ""}})
-    passed, missed = item(), item()
-    d.apply_rerun([passed], {"files": {"go.sum": "match"}})
-    misses = d.apply_rerun([missed], {"files": {"go.sum": "differs"}})
+    passed, missed, blank, twin = item(), item(), item(), item()
+    twin.src["twins"] = ["sub/go.sum"]
+    d.apply_rerun([passed], {"ran": True, "files": {"go.sum": "match"}})
+    misses = d.apply_rerun([missed], {"ran": True, "files": {"go.sum": "differs"}})
+    d.apply_rerun([blank], {"ran": True, "files": {}, "errors": [{"file": "go.sum", "error": "\n"}]})
+    d.apply_rerun([twin], {"ran": True, "files": {"go.sum": "match", "sub/go.sum": "differs"}})
     return [
         check("a lockfile Renovate's tooling reproduces exactly passes", passed.outcome == "pass"),
         check("a lockfile it doesn't reproduce goes to the model review", missed.outcome == "pending" and len(misses) == 1),
+        check("a rerun error with no message still leaves the file to the model", blank.outcome == "pending"),
+        check("a file with the same change elsewhere passes only if both are reproduced", twin.outcome == "pending"),
+        check("no rerun leaves a lockfile as it was", not d.apply_rerun([item()], {"ran": False, "files": {}})),
     ]
 
 
 def rerun_docker():
     import rerun
+    from unittest import mock
     results = []
     for name, head, want in (
         ("Renovate's own gomod update reproduces go.mod and go.sum exactly", GO_HEAD, "match"),
@@ -379,9 +386,9 @@ def rerun_docker():
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             for tag, files in (("base", GO_BASE), ("head", head)):
                 write(Path(tmp, tag), files)
-            os.environ |= {"DEP_REVIEW_BASE": f"{tmp}/base", "DEP_REVIEW_HEAD": f"{tmp}/head"}
-            sys.argv[1:] = [f"{tmp}/work"]
-            rerun.main()
+            with mock.patch.dict(os.environ, {"DEP_REVIEW_BASE": f"{tmp}/base", "DEP_REVIEW_HEAD": f"{tmp}/head"}), \
+                    mock.patch.object(sys, "argv", [sys.argv[0], f"{tmp}/work"]):
+                rerun.main()
             got = json.loads(Path(tmp, "work/rerun.json").read_text())
             results.append(check(name, got["files"].get("go.sum") == want and got["files"].get("go.mod") == "match"))
     return results
