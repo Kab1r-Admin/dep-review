@@ -418,12 +418,11 @@ def apk_index(repo, arch):
     blob, _ = fetch(f"{repo}/{arch}/APKINDEX.tar.gz", timeout=300)
     members = gzip_members(blob)
     name, signature = tar_entry(members[0][1])
-    m = re.fullmatch(r"\.SIGN\.(RSA256|RSA)\.(.+)", name)
+    m = re.fullmatch(r"\.SIGN\.RSA256\.(.+)", name)
     key = APK_KEYS[repo]
-    if not m or m[2] != key.name:
+    if not m or m[1] != key.name:
         raise Mismatch(f"{repo}/{arch}/APKINDEX.tar.gz isn't signed with the pinned key ({name or 'no signature'})")
-    digest = "sha256" if m[1] == "RSA256" else "sha1"
-    if not verify_rsa(key, signature, b"".join(raw for raw, _ in members[1:]), digest):
+    if not verify_rsa(key, signature, b"".join(raw for raw, _ in members[1:]), "sha256"):
         raise Mismatch(f"{repo}/{arch}/APKINDEX.tar.gz fails its signature check")
     index = tarfile.open(fileobj=io.BytesIO(b"".join(data for _, data in members[1:]))).extractfile("APKINDEX").read().decode()
     entries = {}
@@ -442,17 +441,19 @@ def apko_lock(text):
         packages = doc["contents"]["packages"]
     except (json.JSONDecodeError, KeyError, TypeError):
         return None
-    if not isinstance(packages, list) or not all(isinstance(p, dict) and str(p.get("url", "")).endswith(".apk") for p in packages):
+    fields = ("url", "architecture", "name", "version")
+    if not isinstance(packages, list) or not all(
+        isinstance(p, dict) and all(isinstance(p.get(k), str) for k in fields) and p["url"].endswith(".apk") for p in packages
+    ):
         return None
-    out = {}
-    for p in packages:
-        repo = p["url"].rsplit("/", 2)[0]
-        out[(p["architecture"], p["name"])] = {"version": p["version"], "repo": repo, "checksum": p.get("checksum")}
-    return out
+    return {
+        (p["architecture"], p["name"]): {"version": p["version"], "repo": p["url"].rsplit("/", 2)[0], "url": p["url"], "checksum": p.get("checksum")}
+        for p in packages
+    }
 
 
-def leading_members(buf, count):
-    out = []
+def leading_members(buf):
+    out, count = [], 1
     while len(out) < count and buf:
         z = zlib.decompressobj(16 + zlib.MAX_WBITS)
         data = z.decompress(buf)
@@ -460,6 +461,8 @@ def leading_members(buf, count):
             return None
         used = len(buf) - len(z.unused_data)
         out.append((buf[:used], data))
+        if len(out) == 1 and tar_entry(data)[0].startswith(".SIGN."):
+            count = 2
         buf = z.unused_data
     return out if len(out) == count else None
 
@@ -469,13 +472,13 @@ def apk_control(url, checksum, limit=64 << 20):
     with urllib.request.urlopen(urllib.request.Request(url, headers=AGENT), timeout=300) as r:
         while members is None:
             chunk = r.read(1 << 20)
-            if not chunk or len(buf) > limit:
-                break
+            if not chunk:
+                raise Mismatch(f"{url} isn't a complete APK package")
+            if len(buf) > limit:
+                raise NotCovered(f"{url} has a control section too large to read")
             buf += chunk
-            members = leading_members(buf, 2)
-    if members is None:
-        raise Mismatch(f"{url} isn't a complete APK package")
-    control_raw, control = members[1] if tar_entry(members[0][1])[0].startswith(".SIGN.") else members[0]
+            members = leading_members(buf)
+    control_raw, control = members[-1]
     if base64.b64encode(hashlib.sha1(control_raw).digest()).decode() != (checksum or "").removeprefix("Q1"):
         raise Mismatch(f"{url} doesn't match the checksum in the signed index")
     files = {}

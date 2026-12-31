@@ -520,7 +520,9 @@ def dep_item(x, y, read):
         urls = b.get("registryUrls") or []
         m = re.fullmatch(r"(https://.+)/([\w-]+)/APKINDEX\.tar\.gz", urls[0]) if len(urls) == 1 else None
         item = Item("apk", name, a.get("currentValue"), b.get("currentValue") or "")
-        if m and m[1] in APK_SOURCES:
+        if not item.new:
+            item.outcome, item.note = "human", "Renovate gives no pinned version for this package, so there's no single release to review."
+        elif m and m[1] in APK_SOURCES:
             item.src = {"repo": m[1], "arch": {m[2]: None}}
         else:
             item.outcome, item.note = "human", "This review only reads packages from Wolfi's signed repository."
@@ -552,7 +554,11 @@ def apk_lock_items(paths, read, unhandled):
             unhandled[path] = "Changes the package repositories or signing keys this lockfile trusts."
         for (arch, name), new in sorted(after.items()):
             old = before.get((arch, name), {})
+            if new["url"] != f"{new['repo']}/{arch}/{name}-{new['version']}.apk":
+                unhandled[path] = f"Points {name} for {arch} at a file that isn't its package in the repository."
             if old.get("version") == new["version"]:
+                if (old["checksum"], old["url"]) != (new["checksum"], new["url"]):
+                    unhandled[path] = f"Changes where {name} {new['version']} for {arch} comes from, or its checksum, without changing its version."
                 continue
             key = (name, old.get("version"), new["version"], new["repo"])
             item = found.setdefault(key, Item("apk", name, old.get("version"), new["version"], src={"repo": new["repo"], "arch": {}}))
@@ -609,9 +615,12 @@ def review_wolfi(item, reviewer):
     name = f"{new['origin']}.yaml"
     old_files, new_files = ({name: old["recipe"]} if old else {}), {name: new["recipe"]}
     notes = ["Listed in Wolfi's signed index; the build recipe signed into the package was reviewed."]
+    same_repo = old and old["upstream"] and new["upstream"] and old["upstream"][0] == new["upstream"][0]
     if item.old and not old:
         notes.append(f"{item.old} is no longer in the index, so the recipe was reviewed whole.")
-    if old and old["upstream"] and new["upstream"] and old["upstream"][0] == new["upstream"][0] and old["upstream"][1] != new["upstream"][1]:
+    elif same_repo and old["upstream"][1] == new["upstream"][1]:
+        notes.append("Both versions build the same source commit.")
+    if same_repo and old["upstream"][1] != new["upstream"][1]:
         src, (a, b) = new["upstream"][0], (old["upstream"][1], new["upstream"][1])
         old_files |= {f"upstream/{k}": v for k, v in build_files(retrying(repo_files, src, a)).items()}
         new_files |= {f"upstream/{k}": v for k, v in build_files(retrying(repo_files, src, b)).items()}
@@ -620,7 +629,7 @@ def review_wolfi(item, reviewer):
         item.outcome, item.note = "flag", " ".join(notes)
         item.concerns = [{"file": name, "concern": f"The recipe now builds from {new['upstream'][0]}, a different source repository."}]
         return
-    else:
+    elif old and not same_repo:
         notes.append("The upstream source isn't a pinned GitHub commit on both sides, so only the recipe was reviewed.")
     reviewer.review(item, old_files, new_files, " (Wolfi build recipe)")
     item.note = f"{' '.join(notes)} {item.note}"
