@@ -376,7 +376,7 @@ def rerun_docker():
         ("Renovate's own gomod update reproduces go.mod and go.sum exactly", GO_HEAD, "match"),
         ("a go.sum with a line Renovate wouldn't write isn't reproduced", GO_HEAD | {"go.sum": GO_HEAD["go.sum"] + "example.test/x v1.0.0 h1:AAAA=\n"}, "differs"),
     ):
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             for tag, files in (("base", GO_BASE), ("head", head)):
                 write(Path(tmp, tag), files)
             os.environ |= {"DEP_REVIEW_BASE": f"{tmp}/base", "DEP_REVIEW_HEAD": f"{tmp}/head"}

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+trap 'chmod -R a+rwX /work' EXIT
 export LOG_LEVEL=warn LOG_FORMAT=json RENOVATE_BINARY_SOURCE=install RENOVATE_DIST=/usr/src/app/dist
 version=$(renovate --version | tail -1)
 if [ "$version" != "$(node -p 'require("/rerun/package.json").dependencies.renovate')" ]; then

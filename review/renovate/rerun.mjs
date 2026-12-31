@@ -1,12 +1,10 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { createRequire } from "node:module";
 import path from "node:path";
 
 const [base, head, configFile, baseReport, headReport, out, scratch] = process.argv.slice(2);
 const dist = process.env.RENOVATE_DIST ?? path.join(import.meta.dirname, "node_modules/renovate/dist");
 const load = (p) => import(path.join(dist, p));
-const JSON5 = createRequire(path.join(dist, "renovate.js"))("json5");
 
 const TRUSTED = new Set(["cargo", "gomod", "helmv3", "npm"]);
 const TOOLCHAINS = new Set(["golang", "toolchain"]);
@@ -27,6 +25,7 @@ const [
   { get },
   hostRules,
   { init: initLogger },
+  { parseJson },
 ] = await Promise.all([
   "config/global.js",
   "config/defaults.js",
@@ -42,6 +41,7 @@ const [
   "modules/manager/index.js",
   "util/host-rules.js",
   "logger/index.js",
+  "util/common.js",
 ].map(load));
 
 const report = (file) => JSON.parse(readFileSync(file, "utf8")).repositories.local.packageFiles ?? {};
@@ -119,7 +119,7 @@ try {
     hostRules.add({ hostType: "github", matchHost: "github.com", token: process.env.GITHUB_COM_TOKEN });
     delete process.env.GITHUB_COM_TOKEN;
   }
-  const raw = configFile ? JSON5.parse(readFileSync(configFile, "utf8")) : {};
+  const raw = configFile ? parseJson(readFileSync(configFile, "utf8"), configFile) : {};
   const resolved = await resolveConfigPresets(migrateConfig(raw).migratedConfig);
   const merged = mergeChildConfig(getConfig(), { ...resolved, ignoreScripts: true, baseBranch: BRANCH });
   const config = Object.fromEntries(Object.entries(merged).filter(([, v]) => v !== null));
