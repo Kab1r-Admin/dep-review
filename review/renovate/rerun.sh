@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
-trap 'chmod -R a+rwX /work' EXIT
+trap 'chmod -R a+rwX /work 2>/dev/null || true' EXIT
+git config --global --add safe.directory '*'
 export LOG_LEVEL=warn LOG_FORMAT=json RENOVATE_BINARY_SOURCE=install RENOVATE_DIST=/usr/src/app/dist
 version=$(renovate --version | tail -1)
 if [ "$version" != "$(node -p 'require("/rerun/package.json").dependencies.renovate')" ]; then
