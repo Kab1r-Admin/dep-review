@@ -257,7 +257,13 @@ def crate_files(name, version):
 
 @functools.lru_cache(maxsize=8)
 def repo_files(repo, ref):
-    return untar(gh(f"repos/{repo}/tarball/{ref}", accept="application/vnd.github.raw"), nested=False)
+    try:
+        blob = gh(f"repos/{repo}/tarball/{ref}", accept="application/vnd.github.raw")
+    except urllib.error.HTTPError as e:
+        if e.code != 404 or ref.startswith("v") or re.fullmatch(r"[0-9a-f]{40}", ref):
+            raise
+        blob = gh(f"repos/{repo}/tarball/v{ref}", accept="application/vnd.github.raw")
+    return untar(blob, nested=False)
 
 
 def action_files(repo, sha):
@@ -523,7 +529,7 @@ def dep_item(x, y, read):
         if not item.new:
             item.outcome, item.note = "human", "Renovate gives no pinned version for this package, so there's no single release to review."
         elif m and m[1] in APK_SOURCES:
-            item.src = {"repo": m[1], "arch": {m[2]: None}}
+            item.src = {"repo": m[1], "arch": {m[2]: []}}
         else:
             item.outcome, item.note = "human", "This review only reads packages from Wolfi's signed repository."
         return item
@@ -562,7 +568,8 @@ def apk_lock_items(paths, read, unhandled):
                 continue
             key = (name, old.get("version"), new["version"], new["repo"])
             item = found.setdefault(key, Item("apk", name, old.get("version"), new["version"], src={"repo": new["repo"], "arch": {}}))
-            item.src["arch"][arch] = new["checksum"]
+            if new["checksum"] not in (sums := item.src["arch"].setdefault(arch, [])):
+                sums.append(new["checksum"])
             if new["repo"] not in APK_SOURCES:
                 item.outcome, item.note = "human", f"This review only reads packages from Wolfi's signed repository, not {new['repo']}."
     return list(found.values())
@@ -593,27 +600,42 @@ def upstream(recipe_text):
 
 def wolfi_files(item, version):
     repo, entries = item.src["repo"], {}
-    for arch, checksum in item.src["arch"].items():
+    for arch, sums in item.src["arch"].items():
         entry = apk_index(repo, arch).get((item.name, version))
         if entry is None:
             if version != item.new:
                 return None
             raise Mismatch(f"{item.name} {version} isn't in the signed {arch} package index")
-        if checksum and version == item.new and entry.get("C") != checksum:
+        if version == item.new and any(c and entry.get("C") != c for c in sums):
             raise Mismatch(f"{item.name} {version} for {arch} doesn't match the checksum in the signed index")
         entries[arch] = entry
-    arch = "x86_64" if "x86_64" in entries else sorted(entries)[0]
-    control = apk_control(f"{repo}/{arch}/{item.name}-{version}.apk", entries[arch].get("C"))
-    if not (recipe := control.get(".melange.yaml")):
-        raise NotCovered(f"{item.name} {version} doesn't carry the recipe it was built from")
-    return {"recipe": recipe, "origin": entries[arch].get("o") or item.name, "upstream": upstream(recipe)}
+    recipes = {}
+    for arch, entry in sorted(entries.items()):
+        control = apk_control(f"{repo}/{arch}/{item.name}-{version}.apk", entry.get("C"))
+        if not (recipe := control.get(".melange.yaml")):
+            raise NotCovered(f"{item.name} {version} for {arch} doesn't carry the recipe it was built from")
+        recipes[arch] = recipe
+    sources = {upstream(r) for r in recipes.values()}
+    if len(sources) > 1:
+        raise NotCovered(f"{item.name} {version} is built from different sources on different architectures")
+    origins = {e.get("o") or item.name for e in entries.values()}
+    return {"recipes": recipes, "origin": min(origins), "upstream": sources.pop()}
+
+
+def recipe_files(found):
+    if not found:
+        return {}
+    distinct = set(found["recipes"].values())
+    if len(distinct) == 1:
+        return {f"{found['origin']}.yaml": distinct.pop()}
+    return {f"{found['origin']}.{arch}.yaml": r for arch, r in found["recipes"].items()}
 
 
 def review_wolfi(item, reviewer):
     new = retrying(wolfi_files, item, item.new)
     old = retrying(wolfi_files, item, item.old) if item.old else None
     name = f"{new['origin']}.yaml"
-    old_files, new_files = ({name: old["recipe"]} if old else {}), {name: new["recipe"]}
+    old_files, new_files = recipe_files(old), recipe_files(new)
     notes = ["Listed in Wolfi's signed index; the build recipe signed into the package was reviewed."]
     same_repo = old and old["upstream"] and new["upstream"] and old["upstream"][0] == new["upstream"][0]
     if item.old and not old:

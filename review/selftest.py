@@ -161,7 +161,53 @@ def lock_changes():
         unhandled = {}
         items = d.apk_lock_items(["lock.json"], lambda path, tag: lock("Q1a") if tag == "base" else head, unhandled)
         out.append(check(name, not items and "lock.json" in unhandled))
+    old = json.loads(lock("Q1a"))
+    bumped = lambda c: json.dumps({"contents": {"keyring": [], "repositories": [], "packages": [
+        dict(old["contents"]["packages"][0], version="1.9-r0", url="https://packages.wolfi.dev/os/x86_64/jq-1.9-r0.apk", checksum=c)]}})
+    heads = {"a.json": bumped("Q1x"), "b.json": bumped("Q1y")}
+    items = d.apk_lock_items(list(heads), lambda path, tag: lock("Q1a") if tag == "base" else heads[path], {})
+    out.append(check("two lockfiles pinning the same update keep both checksums", len(items) == 1 and items[0].src["arch"]["x86_64"] == ["Q1x", "Q1y"]))
+    same = d.recipe_files({"origin": "jq", "recipes": {"aarch64": "r", "x86_64": "r"}})
+    split = d.recipe_files({"origin": "jq", "recipes": {"aarch64": "a", "x86_64": "x"}})
+    out.append(check("a recipe that differs by architecture is reviewed for each", same == {"jq.yaml": "r"} and set(split) == {"jq.aarch64.yaml", "jq.x86_64.yaml"}))
     return out
+
+
+def tag_prefix():
+    import urllib.error
+    real, asked = d.gh, []
+    def fake(path, **kw):
+        asked.append(path.rsplit("/", 1)[-1])
+        if path.endswith("/1.8.1"):
+            raise urllib.error.HTTPError(path, 404, "Not Found", None, None)
+        raise urllib.error.HTTPError(path, 418, "stop", None, None)
+    d.gh = fake
+    try:
+        d.repo_files.cache_clear()
+        d.repo_files("acme/app", "1.8.1")
+    except urllib.error.HTTPError:
+        pass
+    finally:
+        d.gh = real
+        d.repo_files.cache_clear()
+    return [check("a release Renovate records without its v prefix is fetched by its v tag", asked == ["1.8.1", "v1.8.1"])]
+
+
+def oci_layers():
+    import io, tarfile, sources
+    def layer(text):
+        raw = io.BytesIO()
+        with tarfile.open(fileobj=raw, mode="w") as t:
+            info = tarfile.TarInfo("resource.yaml")
+            info.size = len(text)
+            t.addfile(info, io.BytesIO(text))
+        return raw.getvalue()
+    def contents(first):
+        blobs = {"a": layer(first), "b": layer(b"same")}
+        registry = sources.Registry()
+        registry.blob = lambda name, digest: blobs[digest]
+        return registry.contents("x", {"layers": [{"digest": "a"}, {"digest": "b"}]})
+    return [check("a change in one OCI layer isn't hidden by another layer with the same file", contents(b"old") != contents(b"new"))]
 
 
 def apk(signed, files):
@@ -294,6 +340,7 @@ def renovate():
 
 def live():
     reg, results = Registry(), []
+    results.append(check("a GitHub release recorded without its v prefix is fetched", bool(d.repo_files("fluxcd/source-controller", "1.8.1"))))
     old = reg.inspect("alpine", "3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf")
     results.append(check("docker hub image resolves by digest", old["digest"].startswith("sha256:")))
     results.append(check("every platform of a multi-platform image is read", len(old["platforms"]) > 1))
@@ -337,15 +384,15 @@ def live():
     print(f"     wolfi index: {len(index)} entries, jq versions {versions[-3:]}")
     results.append(check("Wolfi's index passes its signature check against the pinned key", len(index) > 1000 and len(versions) >= 2))
     if len(versions) >= 2:
-        item = d.Item("apk", "jq", versions[-2], versions[-1], src={"repo": "https://packages.wolfi.dev/os", "arch": {"x86_64": index[("jq", versions[-1])].get("C")}})
+        item = d.Item("apk", "jq", versions[-2], versions[-1], src={"repo": "https://packages.wolfi.dev/os", "arch": {"x86_64": [index[("jq", versions[-1])].get("C")]}})
         a, b = d.wolfi_files(item, item.old), d.wolfi_files(item, item.new)
-        print(f"     jq recipe {len(b['recipe'])} chars, upstream {b['upstream']}")
-        results.append(check("a Wolfi package carries a signed recipe for both versions", "package:" in b["recipe"] and bool(a)))
+        print(f"     jq recipe {len(b['recipes']['x86_64'])} chars, upstream {b['upstream']}")
+        results.append(check("a Wolfi package carries a signed recipe for both versions", "package:" in b["recipes"]["x86_64"] and bool(a)))
     return results
 
 
 if __name__ == "__main__":
-    results = unit() + apk_signature() + apk_controls()
+    results = unit() + apk_signature() + apk_controls() + oci_layers() + tag_prefix()
     if "--renovate" in sys.argv:
         results += renovate()
     if "--live" in sys.argv:
