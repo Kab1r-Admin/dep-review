@@ -189,15 +189,16 @@ class Registry:
 
 
     def contents(self, name, manifest, helm=False):
-        files = {}
-        for layer in manifest.get("layers") or []:
+        files, layers = {}, manifest.get("layers") or []
+        for i, layer in enumerate(layers):
             blob = self.blob(name, layer["digest"])
             title = (layer.get("annotations") or {}).get("org.opencontainers.image.title") or layer["digest"]
             try:
                 unpacked = untar(blob, nested=helm, strip=helm)
             except tarfile.TarError:
                 unpacked = {title: text_or_binary(blob)}
-            files.update(unpacked)
+            prefix = f"layer-{i}/" if len(layers) > 1 else ""
+            files.update({prefix + k: v for k, v in unpacked.items()})
         return files
 
 
